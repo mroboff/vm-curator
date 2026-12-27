@@ -737,6 +737,13 @@ fn get_class_description(class_code: u32) -> &'static str {
     }
 }
 
+/// [`check_multi_gpu_passthrough_status`] for status panels drawn every
+/// frame; see [`TtlCache`](super::cache::TtlCache).
+pub fn check_multi_gpu_passthrough_status_cached() -> std::sync::Arc<MultiGpuPassthroughStatus> {
+    static CACHE: super::cache::TtlCache<MultiGpuPassthroughStatus> = super::cache::TtlCache::new();
+    CACHE.get_or(super::cache::STATUS_TTL, check_multi_gpu_passthrough_status)
+}
+
 /// Check multi-GPU passthrough prerequisites
 pub fn check_multi_gpu_passthrough_status() -> MultiGpuPassthroughStatus {
     let mut status = MultiGpuPassthroughStatus {

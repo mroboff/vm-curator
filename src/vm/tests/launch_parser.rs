@@ -348,3 +348,97 @@ fn test_expand_variables_prefers_longest_name() {
         assert_eq!(expand_variables("$DISK_2", &vars, dir), "b.img");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Disk format detection without qemu-img
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_sniff_disk_header_recognises_common_formats() {
+    let mut qcow2 = b"QFI\xfb".to_vec();
+    qcow2.extend_from_slice(&3u32.to_be_bytes());
+    assert_eq!(sniff_disk_header(&qcow2), Some(DiskFormat::Qcow2));
+
+    let mut qcow1 = b"QFI\xfb".to_vec();
+    qcow1.extend_from_slice(&1u32.to_be_bytes());
+    assert_eq!(
+        sniff_disk_header(&qcow1),
+        Some(DiskFormat::Other("qcow".into()))
+    );
+
+    assert_eq!(sniff_disk_header(b"KDMV\x01\0\0\0"), Some(DiskFormat::Vmdk));
+
+    let mut vdi = vec![0u8; 0x44];
+    vdi[..4].copy_from_slice(b"<<< ");
+    vdi[0x40..0x44].copy_from_slice(&[0x7f, 0x10, 0xda, 0xbe]);
+    assert_eq!(sniff_disk_header(&vdi), Some(DiskFormat::Vdi));
+
+    assert_eq!(
+        sniff_disk_header(b"vhdxfile"),
+        Some(DiskFormat::Other("vhdx".into()))
+    );
+    // Raw images, empty and short files have no magic.
+    assert_eq!(sniff_disk_header(&[0u8; 72]), None);
+    assert_eq!(sniff_disk_header(b""), None);
+    assert_eq!(sniff_disk_header(b"QF"), None);
+}
+
+#[test]
+fn test_declared_drive_format() {
+    assert_eq!(
+        declared_drive_format("-drive file=\"$DISK\",format=qcow2,if=virtio"),
+        Some("qcow2")
+    );
+    assert_eq!(
+        declared_drive_format("-drive if=pflash,format=raw,readonly=on,file=/x/OVMF_CODE.fd"),
+        Some("raw")
+    );
+    assert_eq!(declared_drive_format("-drive file=a.img,if=ide"), None);
+    assert_eq!(
+        declared_drive_format("-drive file=a.img,backing_format=qcow2"),
+        None
+    );
+}
+
+/// The real format wins over a misleading extension, firmware and media are
+/// classified from the script alone, and none of it needs qemu-img.
+#[test]
+fn test_guess_disk_format_uses_header_then_declaration_then_extension() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut qcow2 = b"QFI\xfb".to_vec();
+    qcow2.extend_from_slice(&3u32.to_be_bytes());
+    qcow2.resize(4096, 0);
+    let mislabelled = dir.path().join("disk.img");
+    std::fs::write(&mislabelled, &qcow2).unwrap();
+    assert_eq!(
+        guess_disk_format(&mislabelled, DiskRole::System, Some("raw")),
+        DiskFormat::Qcow2
+    );
+
+    let raw = dir.path().join("data.bin");
+    std::fs::write(&raw, vec![0u8; 4096]).unwrap();
+    assert_eq!(
+        guess_disk_format(&raw, DiskRole::System, Some("raw")),
+        DiskFormat::Raw
+    );
+    assert_eq!(
+        guess_disk_format(&raw, DiskRole::System, None),
+        DiskFormat::Raw
+    );
+
+    // Firmware and media are not opened at all: a missing file still resolves.
+    let missing_fw = dir.path().join("OVMF_CODE.fd");
+    assert_eq!(
+        guess_disk_format(&missing_fw, DiskRole::Firmware, Some("qcow2")),
+        DiskFormat::Qcow2
+    );
+    assert_eq!(
+        guess_disk_format(&dir.path().join("install.iso"), DiskRole::Media, None),
+        DiskFormat::from_extension("iso")
+    );
+    assert_eq!(
+        guess_disk_format(Path::new("/dev/sdz"), DiskRole::System, None),
+        DiskFormat::Raw
+    );
+}

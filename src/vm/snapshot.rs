@@ -97,7 +97,7 @@ pub fn validate_snapshot_name(name: &str) -> Result<String> {
 pub fn list_snapshots(disk_path: &Path) -> Result<Vec<Snapshot>> {
     let disk_str = path_to_str(disk_path)?;
     let output = Command::new("qemu-img")
-        .args(["info", "--output=json", disk_str])
+        .args(["info", "-U", "--output=json", disk_str])
         .output()
         .context("Failed to run qemu-img info")?;
 
@@ -228,7 +228,7 @@ pub fn delete_snapshot(disk_path: &Path, name: &str) -> Result<()> {
 pub fn get_disk_info(disk_path: &Path) -> Result<DiskInfo> {
     let disk_str = path_to_str(disk_path)?;
     let output = Command::new("qemu-img")
-        .args(["info", "--output=json", disk_str])
+        .args(["info", "-U", "--output=json", disk_str])
         .output()
         .context("Failed to run qemu-img info")?;
 

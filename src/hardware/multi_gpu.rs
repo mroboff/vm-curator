@@ -9,6 +9,13 @@ use std::process::Command;
 pub struct LookingGlassConfig;
 
 impl LookingGlassConfig {
+    /// [`find_client`](Self::find_client) for panels drawn every frame: the
+    /// lookup (which can spawn `which`) runs at most once per interval.
+    pub fn find_client_cached() -> Option<PathBuf> {
+        static CACHE: super::cache::TtlCache<Option<PathBuf>> = super::cache::TtlCache::new();
+        (*CACHE.get_or(super::cache::STATUS_TTL, Self::find_client)).clone()
+    }
+
     /// Find Looking Glass client in common locations
     pub fn find_client() -> Option<PathBuf> {
         let candidates = [

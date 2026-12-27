@@ -155,10 +155,6 @@ pub fn get_menu_items(vm: &DiscoveredVm, config: &Config) -> Vec<MenuItem> {
         },
     ]);
 
-    // Check for GPU passthrough script
-    let _has_gpu_script = vm.path.join("launch-with-gpu-passthrough.sh").exists();
-    // Future: Add "Launch with GPU Passthrough" or "Remove GPU Passthrough" based on this
-
     items
 }
 

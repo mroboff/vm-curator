@@ -110,6 +110,9 @@ fn disk_image_info_with_runner(path: &Path, runner: &impl QemuImgRunner) -> Resu
     let path_str = path_to_str(path)?;
     let args = vec![
         "info".to_string(),
+        // --force-share: read-only inspection must not fail (or wait) on
+        // the write lock a running VM holds on its disk.
+        "-U".to_string(),
         "--output=json".to_string(),
         path_str.to_string(),
     ];
@@ -391,7 +394,7 @@ mod tests {
         assert_eq!(
             *runner.calls.borrow(),
             vec![
-                vec!["info", "--output=json", "/vms/example/disk.raw"],
+                vec!["info", "-U", "--output=json", "/vms/example/disk.raw"],
                 vec!["resize", "-f", "raw", "/vms/example/disk.raw", "2G"],
             ]
         );
@@ -414,7 +417,7 @@ mod tests {
             assert!(error.to_string().contains("New size must be larger"));
             assert_eq!(
                 *runner.calls.borrow(),
-                vec![vec!["info", "--output=json", "/vms/example/disk.raw"]]
+                vec![vec!["info", "-U", "--output=json", "/vms/example/disk.raw"]]
             );
         }
     }
@@ -430,7 +433,7 @@ mod tests {
         assert!(error.to_string().contains("image is corrupt"));
         assert_eq!(
             *runner.calls.borrow(),
-            vec![vec!["info", "--output=json", "/vms/example/disk.raw"]]
+            vec![vec!["info", "-U", "--output=json", "/vms/example/disk.raw"]]
         );
     }
 

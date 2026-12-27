@@ -531,7 +531,7 @@ fn render_multi_gpu_validation(frame: &mut Frame, area: Rect, status: &MultiGpuP
     ]));
 
     // Looking Glass check
-    let lg_client = LookingGlassConfig::find_client();
+    let lg_client = LookingGlassConfig::find_client_cached();
     let lg_ok = lg_client.is_some();
     let lg_icon = if lg_ok { "[+]" } else { "[-]" };
     let lg_style = if lg_ok { Color::Green } else { Color::Yellow };
