@@ -781,6 +781,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 | Screen::ImportWizard
         )
         && !(matches!(app.screen, Screen::Settings) && app.settings_editing)
+        // The Networks create/edit form has text fields (name, subnet, ...).
+        && !(matches!(app.screen, Screen::NetworkManager) && app.vnet_editor.is_some())
     {
         app.should_quit = true;
         return Ok(());
