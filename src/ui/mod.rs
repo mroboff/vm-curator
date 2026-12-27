@@ -1190,6 +1190,17 @@ fn handle_configuration(app: &mut App, key: KeyEvent) -> Result<()> {
     Ok(())
 }
 
+/// Byte offset of the `col`th character of `s` (its length when `col` is at
+/// or past the end).
+///
+/// The script and notes editors keep the cursor column and horizontal scroll
+/// as *character* counts. Using them directly as byte offsets panicked on
+/// any non-ASCII text — including the em-dashes in the PCI passthrough
+/// section vm-curator itself writes into launch.sh.
+pub(crate) fn char_to_byte(s: &str, col: usize) -> usize {
+    s.char_indices().nth(col).map_or(s.len(), |(i, _)| i)
+}
+
 fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
     let total_lines = app.script_editor_lines.len();
 
@@ -1222,7 +1233,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1240,7 +1251,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1262,7 +1273,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.script_editor_cursor.1 = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
             }
             // Adjust horizontal scroll
@@ -1274,7 +1285,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 < line_len {
                 app.script_editor_cursor.1 += 1;
@@ -1297,7 +1308,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             app.script_editor_cursor.1 = line_len;
         }
@@ -1309,7 +1320,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1325,7 +1336,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1336,8 +1347,9 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Enter, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                let remainder = line[col..].to_string();
-                line.truncate(col);
+                let at = char_to_byte(line, col);
+                let remainder = line[at..].to_string();
+                line.truncate(at);
                 app.script_editor_lines.insert(line_idx + 1, remainder);
                 app.script_editor_cursor = (line_idx + 1, 0);
                 app.script_editor_modified = true;
@@ -1349,7 +1361,8 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let (line_idx, col) = app.script_editor_cursor;
             if col > 0 {
                 if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                    line.remove(col - 1);
+                    let at = char_to_byte(line, col - 1);
+                    line.remove(at);
                     app.script_editor_cursor.1 -= 1;
                     app.script_editor_modified = true;
                 }
@@ -1357,7 +1370,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 // Join with previous line
                 let current_line = app.script_editor_lines.remove(line_idx);
                 if let Some(prev_line) = app.script_editor_lines.get_mut(line_idx - 1) {
-                    let prev_len = prev_line.len();
+                    let prev_len = prev_line.chars().count();
                     prev_line.push_str(&current_line);
                     app.script_editor_cursor = (line_idx - 1, prev_len);
                     app.script_editor_modified = true;
@@ -1369,8 +1382,9 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Delete, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                if col < line.len() {
-                    line.remove(col);
+                if col < line.chars().count() {
+                    let at = char_to_byte(line, col);
+                    line.remove(at);
                     app.script_editor_modified = true;
                 } else if line_idx < total_lines - 1 {
                     // Join with next line
@@ -1388,7 +1402,8 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Tab, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert_str(col, "    ");
+                let at = char_to_byte(line, col);
+                line.insert_str(at, "    ");
                 app.script_editor_cursor.1 += 4;
                 app.script_editor_modified = true;
             }
@@ -1398,7 +1413,8 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert(col, c);
+                let at = char_to_byte(line, col);
+                line.insert(at, c);
                 app.script_editor_cursor.1 += 1;
                 app.script_editor_modified = true;
             }
@@ -1439,7 +1455,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1455,7 +1471,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1475,7 +1491,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.script_editor_cursor.1 = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
             }
             if app.script_editor_cursor.1 < app.script_editor_h_scroll {
@@ -1486,7 +1502,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 < line_len {
                 app.script_editor_cursor.1 += 1;
@@ -1507,7 +1523,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             app.script_editor_cursor.1 = line_len;
         }
@@ -1518,7 +1534,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1533,7 +1549,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1544,8 +1560,9 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Enter, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                let remainder = line[col..].to_string();
-                line.truncate(col);
+                let at = char_to_byte(line, col);
+                let remainder = line[at..].to_string();
+                line.truncate(at);
                 app.script_editor_lines.insert(line_idx + 1, remainder);
                 app.script_editor_cursor = (line_idx + 1, 0);
                 app.script_editor_modified = true;
@@ -1557,14 +1574,15 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let (line_idx, col) = app.script_editor_cursor;
             if col > 0 {
                 if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                    line.remove(col - 1);
+                    let at = char_to_byte(line, col - 1);
+                    line.remove(at);
                     app.script_editor_cursor.1 -= 1;
                     app.script_editor_modified = true;
                 }
             } else if line_idx > 0 {
                 let current_line = app.script_editor_lines.remove(line_idx);
                 if let Some(prev_line) = app.script_editor_lines.get_mut(line_idx - 1) {
-                    let prev_len = prev_line.len();
+                    let prev_len = prev_line.chars().count();
                     prev_line.push_str(&current_line);
                     app.script_editor_cursor = (line_idx - 1, prev_len);
                     app.script_editor_modified = true;
@@ -1576,8 +1594,9 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Delete, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                if col < line.len() {
-                    line.remove(col);
+                if col < line.chars().count() {
+                    let at = char_to_byte(line, col);
+                    line.remove(at);
                     app.script_editor_modified = true;
                 } else if line_idx < total_lines - 1 {
                     let next_line = app.script_editor_lines.remove(line_idx + 1);
@@ -1594,7 +1613,8 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Tab, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert_str(col, "    ");
+                let at = char_to_byte(line, col);
+                line.insert_str(at, "    ");
                 app.script_editor_cursor.1 += 4;
                 app.script_editor_modified = true;
             }
@@ -1604,7 +1624,8 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert(col, c);
+                let at = char_to_byte(line, col);
+                line.insert(at, c);
                 app.script_editor_cursor.1 += 1;
                 app.script_editor_modified = true;
             }
@@ -3469,5 +3490,67 @@ mod tests {
         assert!(disabled.contains("VM_CURATOR_VIDEO_ARGS=(-vga virtio)"));
         assert!(disabled.contains("-display sdl"));
         assert!(!disabled.contains("gl=on"));
+    }
+
+    fn test_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            vm_library_path: dir.path().to_path_buf(),
+            ..crate::config::Config::default()
+        };
+        let app = App::new_with_progress(config, |_, _, _| {}).unwrap();
+        (dir, app)
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn char_to_byte_handles_multibyte_and_out_of_range() {
+        assert_eq!(char_to_byte("a—b", 0), 0);
+        assert_eq!(char_to_byte("a—b", 1), 1);
+        assert_eq!(char_to_byte("a—b", 2), 4);
+        assert_eq!(char_to_byte("a—b", 3), 5);
+        assert_eq!(char_to_byte("a—b", 99), 5);
+    }
+
+    /// Both editors used the cursor column as a byte offset and panicked on
+    /// non-ASCII text, e.g. the em-dash vm-curator writes into launch.sh.
+    #[test]
+    fn editors_survive_non_ascii_lines() {
+        type Handler = fn(&mut App, KeyEvent) -> Result<()>;
+        let handlers: [Handler; 2] = [handle_raw_script, handle_edit_notes];
+        for handler in handlers {
+            let (_dir, mut app) = test_app();
+            app.script_editor_lines = vec!["é — ü".to_string(), "日本".to_string()];
+            app.script_editor_cursor = (0, 0);
+            app.script_editor_h_scroll = 0;
+
+            // Walk right across every character, typing and deleting as we go.
+            for _ in 0..3 {
+                handler(&mut app, press(KeyCode::Right)).unwrap();
+            }
+            handler(&mut app, press(KeyCode::Char('ß'))).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é —ß ü");
+            handler(&mut app, press(KeyCode::Backspace)).unwrap();
+            handler(&mut app, press(KeyCode::Backspace)).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é  ü");
+            handler(&mut app, press(KeyCode::Delete)).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é ü");
+            handler(&mut app, press(KeyCode::Tab)).unwrap();
+            handler(&mut app, press(KeyCode::Enter)).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é     ");
+            assert_eq!(app.script_editor_lines[1], "ü");
+
+            // End of a multi-byte line, then join lines both ways.
+            handler(&mut app, press(KeyCode::Down)).unwrap();
+            handler(&mut app, press(KeyCode::End)).unwrap();
+            assert_eq!(app.script_editor_cursor, (2, 2));
+            handler(&mut app, press(KeyCode::Home)).unwrap();
+            handler(&mut app, press(KeyCode::Backspace)).unwrap();
+            assert_eq!(app.script_editor_lines[1], "ü日本");
+            assert_eq!(app.script_editor_cursor, (1, 1));
+        }
     }
 }
