@@ -786,25 +786,27 @@ fn handle_review(app: &mut App, key: KeyEvent) -> Result<()> {
             }
         }
         KeyCode::Enter => {
-            // Execute import
-            let result = execute_import_from_state(app);
-            match result {
-                Ok(()) => {
-                    let vm_name = app
-                        .import_state
-                        .as_ref()
-                        .map(|s| s.vm_name.clone())
-                        .unwrap_or_default();
-                    app.import_state = None;
-
-                    // Pop the ImportWizard screen
-                    while app.screen == crate::app::Screen::ImportWizard {
-                        app.pop_screen();
-                    }
-
-                    // Refresh VM list
-                    let _ = app.refresh_vms();
-                    app.set_status(format!("Imported: {}", vm_name));
+            // Importing can copy multi-gigabyte disks, so it runs on a
+            // worker thread; `finish_import` handles the result.
+            match prepare_import(app) {
+                Ok(job) => {
+                    let tx = app.background_tx.clone();
+                    app.begin_background(format!("Importing {}...", job.vm_name));
+                    std::thread::spawn(move || {
+                        let error = import::execute_import(
+                            &job.library_path,
+                            &job.vm,
+                            &job.vm_name,
+                            &job.folder_name,
+                            job.disk_action,
+                        )
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                        let _ = tx.send(crate::app::BackgroundResult::VmImported {
+                            vm_name: job.vm_name,
+                            error,
+                        });
+                    });
                 }
                 Err(e) => {
                     if let Some(ref mut state) = app.import_state {
@@ -846,8 +848,17 @@ fn handle_review_editing(app: &mut App, key: KeyEvent) -> Result<()> {
     Ok(())
 }
 
-/// Execute the import using current wizard state
-fn execute_import_from_state(app: &App) -> Result<()> {
+/// Everything a worker thread needs to run an import.
+struct ImportJob {
+    library_path: std::path::PathBuf,
+    vm: crate::wizard_types::ImportableVm,
+    vm_name: String,
+    folder_name: String,
+    disk_action: crate::wizard_types::ImportDiskAction,
+}
+
+/// Validate the wizard state and snapshot it for the worker thread.
+fn prepare_import(app: &App) -> Result<ImportJob> {
     let state = app
         .import_state
         .as_ref()
@@ -865,15 +876,36 @@ fn execute_import_from_state(app: &App) -> Result<()> {
         anyhow::bail!("Folder name cannot be empty");
     }
 
-    import::execute_import(
-        &app.config.vm_library_path,
-        vm,
-        &state.vm_name,
-        &state.folder_name,
-        state.disk_action,
-    )?;
+    Ok(ImportJob {
+        library_path: app.config.vm_library_path.clone(),
+        vm: vm.clone(),
+        vm_name: state.vm_name.clone(),
+        folder_name: state.folder_name.clone(),
+        disk_action: state.disk_action,
+    })
+}
 
-    Ok(())
+/// Finish an import started by the review step, on the UI thread.
+pub(crate) fn finish_import(app: &mut App, vm_name: &str, error: Option<String>) {
+    match error {
+        None => {
+            app.import_state = None;
+
+            // Pop the ImportWizard screen
+            while app.screen == crate::app::Screen::ImportWizard {
+                app.pop_screen();
+            }
+
+            // Refresh VM list
+            let _ = app.refresh_vms();
+            app.set_status(format!("Imported: {}", vm_name));
+        }
+        Some(e) => {
+            if let Some(ref mut state) = app.import_state {
+                state.error_message = Some(e);
+            }
+        }
+    }
 }
 
 // =========================================================================

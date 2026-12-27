@@ -442,24 +442,19 @@ fn execute_confirm_action(app: &mut App, action: ConfirmAction) -> Result<()> {
                 if app.running_vms.contains_key(&vm.id) {
                     app.set_status(format!("{} is already running", vm.display_name()));
                 } else {
+                    // The launcher waits ~0.8 s to see whether QEMU dies at
+                    // once; do that off the UI thread. The result is handled
+                    // in `App::check_background_results`.
                     let options = app.take_launch_options();
-                    let result = launch_vm_with_error_check(&vm, &options);
-
-                    if result.success {
-                        // Status polling runs every 3 s; record the PID now so
-                        // reset/delete/resize cannot race a just-launched VM.
-                        if let Some(pid) = result.pid {
-                            app.running_vms.insert(vm.id.clone(), pid);
-                        }
-                        app.set_status(format!("Launched: {}", result.vm_name));
-                    } else {
-                        // Show error in the error dialog for better visibility
-                        let error_msg = result.error.unwrap_or_else(|| "Unknown error".to_string());
-                        app.show_error(format!(
-                            "Failed to launch {}\n\n{}",
-                            result.vm_name, error_msg
-                        ));
-                    }
+                    let tx = app.background_tx.clone();
+                    app.begin_background(format!("Launching {}...", vm.display_name()));
+                    thread::spawn(move || {
+                        let result = launch_vm_with_error_check(&vm, &options);
+                        let _ = tx.send(BackgroundResult::VmLaunched {
+                            vm_id: vm.id.clone(),
+                            result,
+                        });
+                    });
                 }
             }
         }
@@ -596,6 +591,49 @@ fn execute_confirm_action(app: &mut App, action: ConfirmAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Progress popup for a background operation (see `App::begin_background`).
+/// Drawn over whatever screen started it, with a spinner so it is obvious
+/// the application has not hung during a long disk copy.
+fn render_busy_overlay(app: &App, frame: &mut Frame) {
+    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+    let Some((message, started)) = app.loading_message.as_ref() else {
+        return;
+    };
+    // Don't flash a popup for operations that finish at once.
+    let elapsed = started.elapsed();
+    if elapsed.as_millis() < 150 {
+        return;
+    }
+    const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    let tick = (elapsed.as_millis() / 100) as usize % SPINNER.len();
+    let text = if elapsed.as_secs() >= 3 {
+        format!("{} {}  ({}s)", SPINNER[tick], message, elapsed.as_secs())
+    } else {
+        format!("{} {}", SPINNER[tick], message)
+    };
+
+    let area = frame.area();
+    let width = (text.chars().count() as u16 + 6).min(area.width);
+    let height = 3.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .style(Style::default().bg(Color::Black));
+    let paragraph = Paragraph::new(text)
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(Color::White))
+        .block(block);
+    frame.render_widget(paragraph, popup);
 }
 
 /// Render a dimming overlay over the entire screen
@@ -760,6 +798,8 @@ fn render(app: &App, frame: &mut Frame) {
             screens::network_manager::render(app, frame);
         }
     }
+
+    render_busy_overlay(app, frame);
 }
 
 /// Handle key input
@@ -3612,5 +3652,90 @@ mod tests {
         assert_eq!(app.take_launch_options().boot_mode, BootMode::Install);
         assert_eq!(app.boot_mode, BootMode::Normal);
         assert_eq!(app.take_launch_options().boot_mode, BootMode::Normal);
+    }
+
+    /// Wait for the worker thread behind `app.loading`, as the event loop does.
+    fn wait_for_background(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.loading {
+            assert!(
+                Instant::now() < deadline,
+                "background operation never finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            app.check_background_results();
+        }
+    }
+
+    /// Creating a VM (which may copy a multi-gigabyte disk) must not run on
+    /// the UI thread: Enter returns at once with the app marked busy, and the
+    /// wizard is closed by the result arriving on the background channel.
+    #[test]
+    fn create_runs_in_background_and_finishes_the_wizard() {
+        use crate::wizard_types::{CreateWizardState, DiskAction, WizardDiskSource, WizardStep};
+
+        let (dir, mut app) = test_app();
+        let source = dir.path().join("source.raw");
+        std::fs::write(&source, b"raw disk fixture").unwrap();
+
+        app.wizard_state = Some(CreateWizardState {
+            step: WizardStep::Confirm,
+            vm_name: "Background VM".to_string(),
+            folder_name: "background-vm".to_string(),
+            disk_source: WizardDiskSource::ExistingImage,
+            existing_disk_path: Some(source),
+            existing_disk_action: DiskAction::Copy,
+            auto_launch: false,
+            ..CreateWizardState::default()
+        });
+        app.push_screen(Screen::CreateWizard);
+
+        screens::create_wizard::handle_key(&mut app, press(KeyCode::Enter)).unwrap();
+        assert!(app.loading, "creation should be handed to a worker thread");
+        assert!(app.loading_message.is_some());
+        assert!(
+            app.wizard_state.is_some(),
+            "wizard stays open until the result arrives"
+        );
+
+        wait_for_background(&mut app);
+        assert!(app.loading_message.is_none());
+        assert!(app.wizard_state.is_none());
+        assert_ne!(app.screen, Screen::CreateWizard);
+        assert!(dir.path().join("background-vm/launch.sh").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("background-vm/background-vm.raw")).unwrap(),
+            b"raw disk fixture"
+        );
+        assert!(app.vms.iter().any(|vm| vm.id == "background-vm"));
+    }
+
+    /// A failed creation reports into the still-open wizard.
+    #[test]
+    fn create_failure_is_reported_in_the_wizard() {
+        use crate::wizard_types::{CreateWizardState, DiskAction, WizardDiskSource, WizardStep};
+
+        let (dir, mut app) = test_app();
+        app.wizard_state = Some(CreateWizardState {
+            step: WizardStep::Confirm,
+            vm_name: "Broken".to_string(),
+            folder_name: "broken".to_string(),
+            disk_source: WizardDiskSource::ExistingImage,
+            existing_disk_path: Some(dir.path().join("does-not-exist.raw")),
+            existing_disk_action: DiskAction::Copy,
+            ..CreateWizardState::default()
+        });
+        app.push_screen(Screen::CreateWizard);
+
+        screens::create_wizard::handle_key(&mut app, press(KeyCode::Enter)).unwrap();
+        wait_for_background(&mut app);
+
+        let state = app
+            .wizard_state
+            .as_ref()
+            .expect("wizard stays open on failure");
+        let message = state.error_message.clone().unwrap_or_default();
+        assert!(message.contains("Failed to create VM"), "{message}");
+        assert_eq!(app.screen, Screen::CreateWizard);
     }
 }

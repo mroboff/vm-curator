@@ -283,6 +283,9 @@ pub struct App {
     pub background_tx: Sender<BackgroundResult>,
     /// Whether a background operation is in progress
     pub loading: bool,
+    /// What the background operation is doing, shown in a progress popup
+    /// (with the time it started) while input is held back.
+    pub loading_message: Option<(String, Instant)>,
     /// Error dialog content (for detailed errors)
     pub error_detail: Option<String>,
     /// Error dialog scroll position
@@ -381,6 +384,24 @@ pub enum BackgroundResult {
     SnapshotsLoaded {
         snapshots: Vec<Snapshot>,
         error: Option<String>,
+    },
+    /// The creation wizard finished building a VM (this can copy or move a
+    /// multi-gigabyte disk image, so it runs off the UI thread).
+    VmCreated {
+        vm_name: String,
+        auto_launch: bool,
+        result: std::result::Result<crate::vm::create::CreatedVm, String>,
+    },
+    /// The import wizard finished (may copy multi-gigabyte disks).
+    VmImported {
+        vm_name: String,
+        error: Option<String>,
+    },
+    /// A launch finished its start-up check (which waits ~0.8 s to see
+    /// whether QEMU dies immediately).
+    VmLaunched {
+        vm_id: String,
+        result: crate::vm::lifecycle::LaunchResult,
     },
 }
 
@@ -513,6 +534,7 @@ impl App {
             background_rx,
             background_tx,
             loading: false,
+            loading_message: None,
             error_detail: None,
             error_scroll: 0,
             info_scroll: 0,
@@ -1175,12 +1197,49 @@ impl App {
         }
     }
 
+    /// Mark a background operation as running: input is held back and a
+    /// progress popup with `message` is drawn until its result arrives.
+    pub fn begin_background(&mut self, message: impl Into<String>) {
+        self.loading = true;
+        self.loading_message = Some((message.into(), Instant::now()));
+    }
+
     /// Check for background operation results (call in event loop)
     pub fn check_background_results(&mut self) {
         // Non-blocking check for results
         while let Ok(result) = self.background_rx.try_recv() {
             self.loading = false;
+            self.loading_message = None;
             match result {
+                BackgroundResult::VmCreated {
+                    vm_name,
+                    auto_launch,
+                    result,
+                } => crate::ui::screens::create_wizard::finish_create(
+                    self,
+                    &vm_name,
+                    auto_launch,
+                    result,
+                ),
+                BackgroundResult::VmImported { vm_name, error } => {
+                    crate::ui::screens::import_wizard::finish_import(self, &vm_name, error)
+                }
+                BackgroundResult::VmLaunched { vm_id, result } => {
+                    if result.success {
+                        // Status polling runs every 3 s; record the PID now so
+                        // reset/delete/resize cannot race a just-launched VM.
+                        if let Some(pid) = result.pid {
+                            self.running_vms.insert(vm_id, pid);
+                        }
+                        self.set_status(format!("Launched: {}", result.vm_name));
+                    } else {
+                        let error_msg = result.error.unwrap_or_else(|| "Unknown error".to_string());
+                        self.show_error(format!(
+                            "Failed to launch {}\n\n{}",
+                            result.vm_name, error_msg
+                        ));
+                    }
+                }
                 BackgroundResult::SnapshotCreated {
                     name,
                     success,

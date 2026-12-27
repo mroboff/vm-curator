@@ -3655,66 +3655,85 @@ fn handle_step_confirm(app: &mut App, key: KeyEvent) -> Result<()> {
             let state = app.wizard_state.as_ref().unwrap().clone();
             let vm_name = state.vm_name.clone();
 
-            match create_vm_with_disk_format(&library_path, &state, app.create_wizard_disk_format) {
-                Ok(created) => {
-                    // Cancel wizard first (closes screens)
-                    app.cancel_wizard();
-
-                    // Refresh VM list to include the new VM
-                    match app.refresh_vms() {
-                        Ok(()) => {
-                            app.set_status(format!("VM created: {}", vm_name));
-                        }
-                        Err(e) => {
-                            app.set_status(format!("VM created but refresh failed: {}", e));
-                        }
-                    }
-
-                    // If auto_launch is enabled, find and launch the new VM
-                    if auto_launch {
-                        // Find the newly created VM and select it
-                        if let Some(idx) = app
-                            .vms
-                            .iter()
-                            .position(|vm| vm.launch_script == created.launch_script)
-                        {
-                            // Find in visual order
-                            if let Some(visual_idx) =
-                                app.visual_order.iter().position(|&filtered_idx| {
-                                    app.filtered_indices.get(filtered_idx) == Some(&idx)
-                                })
-                            {
-                                app.selected_vm = visual_idx;
-
-                                // Set boot mode to install
-                                app.boot_mode = crate::vm::BootMode::Install;
-
-                                // Launch the VM
-                                match launch_created_vm(app) {
-                                    Ok(()) => {
-                                        app.set_status(format!("Launched: {}", vm_name));
-                                    }
-                                    Err(e) => {
-                                        app.set_status(format!(
-                                            "VM created but launch failed: {}",
-                                            e
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    if let Some(ref mut state) = app.wizard_state {
-                        state.error_message = Some(format!("Failed to create VM: {}", e));
-                    }
-                }
-            }
+            // Creating can copy or move a multi-gigabyte disk image, so it
+            // runs on a worker thread; the result comes back through the
+            // background channel and is handled by `finish_create`.
+            let disk_format = app.create_wizard_disk_format;
+            let tx = app.background_tx.clone();
+            app.begin_background(format!("Creating {}...", vm_name));
+            std::thread::spawn(move || {
+                let result = create_vm_with_disk_format(&library_path, &state, disk_format)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(crate::app::BackgroundResult::VmCreated {
+                    vm_name,
+                    auto_launch,
+                    result,
+                });
+            });
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Finish a VM creation started by the confirm step, on the UI thread.
+pub(crate) fn finish_create(
+    app: &mut App,
+    vm_name: &str,
+    auto_launch: bool,
+    result: std::result::Result<crate::vm::create::CreatedVm, String>,
+) {
+    match result {
+        Ok(created) => {
+            // Cancel wizard first (closes screens)
+            app.cancel_wizard();
+
+            // Refresh VM list to include the new VM
+            match app.refresh_vms() {
+                Ok(()) => {
+                    app.set_status(format!("VM created: {}", vm_name));
+                }
+                Err(e) => {
+                    app.set_status(format!("VM created but refresh failed: {}", e));
+                }
+            }
+
+            // If auto_launch is enabled, find and launch the new VM
+            if auto_launch {
+                // Find the newly created VM and select it
+                if let Some(idx) = app
+                    .vms
+                    .iter()
+                    .position(|vm| vm.launch_script == created.launch_script)
+                {
+                    // Find in visual order
+                    if let Some(visual_idx) = app.visual_order.iter().position(|&filtered_idx| {
+                        app.filtered_indices.get(filtered_idx) == Some(&idx)
+                    }) {
+                        app.selected_vm = visual_idx;
+
+                        // Set boot mode to install
+                        app.boot_mode = crate::vm::BootMode::Install;
+
+                        // Launch the VM
+                        match launch_created_vm(app) {
+                            Ok(()) => {
+                                app.set_status(format!("Launched: {}", vm_name));
+                            }
+                            Err(e) => {
+                                app.set_status(format!("VM created but launch failed: {}", e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if let Some(ref mut state) = app.wizard_state {
+                state.error_message = Some(format!("Failed to create VM: {}", e));
+            }
+        }
+    }
 }
 
 /// Launch a newly created VM
