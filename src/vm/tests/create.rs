@@ -1857,3 +1857,34 @@ fn test_create_vm_directory_rejects_traversal() {
     assert!(create_vm_directory(lib.path(), "/tmp/abs-escape").is_err());
     assert!(create_vm_directory(lib.path(), "ok-name").is_ok());
 }
+
+/// The allowlist must not alter any built-in profile: every shipped value
+/// has to pass through `sanitize_qemu_config` unchanged.
+#[test]
+fn test_sanitize_leaves_every_builtin_profile_untouched() {
+    let store = crate::metadata::QemuProfileStore::load_embedded();
+    let profiles = store.list_all();
+    assert!(profiles.len() > 100);
+    for (id, profile) in profiles {
+        let config = WizardQemuConfig::from_profile(profile);
+        let clean = sanitize_qemu_config(&config);
+        assert_eq!(clean.emulator, config.emulator, "{id}: emulator");
+        assert_eq!(clean.machine, config.machine, "{id}: machine");
+        assert_eq!(clean.cpu_model, config.cpu_model, "{id}: cpu_model");
+        assert_eq!(clean.vga, config.vga, "{id}: vga");
+        assert_eq!(clean.display, config.display, "{id}: display");
+        assert_eq!(
+            clean.disk_interface, config.disk_interface,
+            "{id}: disk_interface"
+        );
+        assert_eq!(
+            clean.network_model, config.network_model,
+            "{id}: network_model"
+        );
+        assert_eq!(
+            clean.network_backend, config.network_backend,
+            "{id}: network_backend"
+        );
+        assert_eq!(clean.audio, config.audio, "{id}: audio");
+    }
+}
