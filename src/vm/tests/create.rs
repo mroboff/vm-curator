@@ -1742,3 +1742,118 @@ fn test_generate_launch_script_sets_window_name_from_vm_dir() {
     assert!(invocations >= 3, "expected several boot-mode invocations");
     assert_eq!(names, invocations, "one -name per invocation");
 }
+
+// ---------------------------------------------------------------------------
+// Script-injection hardening
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dq_escape_neutralises_shell_metacharacters() {
+    assert_eq!(dq_escape("Windows 11 (test)"), "Windows 11 (test)");
+    assert_eq!(dq_escape("a\"; rm -rf ~; \""), "a\\\"; rm -rf ~; \\\"");
+    assert_eq!(dq_escape("$(id) `id` $HOME"), "\\$(id) \\`id\\` \\$HOME");
+    assert_eq!(dq_escape("two\nlines"), "twolines");
+}
+
+#[test]
+fn test_validators() {
+    assert!(is_valid_emulator("qemu-system-x86_64"));
+    assert!(is_valid_emulator("/usr/bin/qemu-system-aarch64"));
+    assert!(!is_valid_emulator("qemu-system-x86_64; id"));
+    assert!(!is_valid_emulator("/tmp/evil"));
+    assert!(!is_valid_emulator("qemu-system-"));
+
+    assert!(is_valid_bridge_name("br0"));
+    assert!(is_valid_bridge_name("vmc-lab"));
+    assert!(!is_valid_bridge_name("br0,helper=/tmp/evil"));
+    assert!(!is_valid_bridge_name("averyveryverylongname"));
+    assert!(!is_valid_bridge_name(""));
+
+    assert!(validate_component_name("windows-11").is_ok());
+    assert!(validate_component_name("größe_2.0").is_ok());
+    for bad in [
+        "", ".", "..", "../x", "a/b", "/abs", "-rf", ".hidden", "a b", "a,b", "a$b", "a\nb",
+    ] {
+        assert!(
+            validate_component_name(bad).is_err(),
+            "{bad:?} must be rejected"
+        );
+    }
+
+    assert_eq!(qemu_opt_escape("/a,b/c"), "/a,,b/c");
+}
+
+/// A hostile name or config (e.g. from an imported libvirt file) must not be
+/// able to run commands or add QEMU options when the script is launched.
+#[test]
+fn test_generated_script_resists_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("pwned");
+    let payload = format!("touch {}", marker.display());
+
+    let config = WizardQemuConfig {
+        emulator: format!("qemu-system-x86_64; {payload}"),
+        machine: Some(format!("q35 $({payload})")),
+        vga: format!("std\n{payload}"),
+        display: format!("gtk`{payload}`"),
+        disk_interface: format!("ide\"; {payload}; \""),
+        network_model: "e1000,romfile=/etc/shadow".to_string(),
+        network_backend: "bridge".to_string(),
+        bridge_name: Some("br0,helper=/tmp/evil".to_string()),
+        ..WizardQemuConfig::default()
+    };
+    let name = format!("evil\"; {payload}; echo \"\n$({payload}) `{payload}`");
+    let script =
+        generate_launch_script_with_os(&name, "disk.qcow2", None, false, &config, None, None);
+
+    assert!(
+        !script.contains("helper="),
+        "bridge helper injected:\n{script}"
+    );
+    assert!(
+        !script.contains("romfile="),
+        "device option injected:\n{script}"
+    );
+    // The payload may only survive as inert text: in the header comment, or
+    // backslash-escaped inside the double-quoted "Booting ..." echo.
+    for line in script.lines().filter(|l| l.contains(&payload)) {
+        let t = line.trim_start();
+        assert!(
+            t.starts_with('#') || t.starts_with("echo \"Booting "),
+            "payload reached live syntax: {line}"
+        );
+    }
+
+    // Run the default branch for real, with a stub emulator first on PATH.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let stub = bin.join("qemu-system-x86_64");
+    std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = dir.path().join("launch.sh");
+    std::fs::write(&path, &script).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let output = std::process::Command::new("bash")
+        .arg(&path)
+        .current_dir(dir.path())
+        .env("PATH", format!("{}:{old_path}", bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "script failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists(), "injected command ran:\n{script}");
+}
+
+#[test]
+fn test_create_vm_directory_rejects_traversal() {
+    let lib = tempfile::tempdir().unwrap();
+    assert!(create_vm_directory(lib.path(), "../escape").is_err());
+    assert!(create_vm_directory(lib.path(), "/tmp/abs-escape").is_err());
+    assert!(create_vm_directory(lib.path(), "ok-name").is_ok());
+}
