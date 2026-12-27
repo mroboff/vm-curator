@@ -321,3 +321,30 @@ esac
     assert!(!paths.iter().any(|p| p.contains('$')));
     assert!(paths.iter().any(|p| p.ends_with("openwrt.raw")));
 }
+
+/// An unclosed quote (a value continued on the next line) or non-ASCII text
+/// used to panic here, which took down the TUI and every CLI command at
+/// startup because discovery parses every launch.sh.
+#[test]
+fn test_extract_quoted_value_never_panics() {
+    assert_eq!(extract_quoted_value("\""), "");
+    assert_eq!(extract_quoted_value("\"é"), "é");
+    assert_eq!(extract_quoted_value("\"Café VM\" # note"), "Café VM");
+    assert_eq!(
+        extract_quoted_value("\"$(dirname \"$0\")/disk.img\""),
+        "$(dirname \"$0\")/disk.img"
+    );
+    assert_eq!(extract_quoted_value("'ünï' x"), "ünï");
+    assert_eq!(extract_quoted_value("plain # c"), "plain");
+}
+
+#[test]
+fn test_expand_variables_prefers_longest_name() {
+    let mut vars = HashMap::new();
+    vars.insert("DISK".to_string(), "a.img".to_string());
+    vars.insert("DISK_2".to_string(), "b.img".to_string());
+    let dir = Path::new("/vm");
+    for _ in 0..20 {
+        assert_eq!(expand_variables("$DISK_2", &vars, dir), "b.img");
+    }
+}

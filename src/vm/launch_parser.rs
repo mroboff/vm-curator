@@ -303,25 +303,29 @@ fn extract_shell_variables(content: &str, vm_dir: &Path) -> HashMap<String, Stri
 
 /// Extract a quoted value, handling nested quotes and command substitutions
 fn extract_quoted_value(s: &str) -> String {
-    if s.starts_with('"') {
-        // Find the matching closing quote, accounting for nested quotes in $()
-        let chars: Vec<char> = s.chars().collect();
+    if let Some(body) = s.strip_prefix('"') {
+        // Find the matching closing quote, accounting for nested quotes in
+        // $(). Work in byte offsets from `char_indices`: indexing the string
+        // with a char count panics on non-ASCII text, and an unclosed quote
+        // (a value continued on the next line) must not panic either — it
+        // simply runs to the end of the line.
         let mut depth = 0;
-        let mut end_idx = s.len() - 1;
-
-        for (i, &c) in chars.iter().enumerate().skip(1) {
+        let mut end = body.len();
+        let mut prev = '"';
+        for (i, c) in body.char_indices() {
             match c {
-                '(' if i > 0 && chars[i - 1] == '$' => depth += 1,
+                '(' if prev == '$' => depth += 1,
                 ')' if depth > 0 => depth -= 1,
                 '"' if depth == 0 => {
-                    end_idx = i;
+                    end = i;
                     break;
                 }
                 _ => {}
             }
+            prev = c;
         }
 
-        s[1..end_idx].to_string()
+        body[..end].to_string()
     } else if let Some(stripped) = s.strip_prefix('\'') {
         // Single quotes don't nest - find first closing quote
         if let Some(end) = stripped.find('\'') {
@@ -371,14 +375,19 @@ fn expand_variables(s: &str, vars: &HashMap<String, String>, vm_dir: &Path) -> S
         }
     }
 
+    // Longest names first, so `$DISK` cannot clobber the start of `$DISK_2`
+    // (HashMap iteration order made that nondeterministic).
+    let mut names: Vec<&String> = vars.keys().collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
     // Expand ${VAR} format
-    for (name, value) in vars {
-        result = result.replace(&format!("${{{}}}", name), value);
+    for name in &names {
+        result = result.replace(&format!("${{{}}}", name), &vars[*name]);
     }
 
     // Expand $VAR format (must be done after ${VAR} to avoid partial matches)
-    for (name, value) in vars {
-        result = result.replace(&format!("${}", name), value);
+    for name in &names {
+        result = result.replace(&format!("${}", name), &vars[*name]);
     }
 
     // Handle $HOME
