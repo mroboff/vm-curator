@@ -258,3 +258,10 @@ fn generate_pci_section_grants_user_access_to_vfio_groups() {
     // Devices already on vfio-pci (early-bound) still need the grant.
     assert!(section.contains("if (( need_bind )) || ! _vfio_access_ok; then"));
 }
+
+#[test]
+fn truncate_str_cuts_on_character_boundaries() {
+    assert_eq!(truncate_str("short", 10), "short");
+    assert_eq!(truncate_str("Señor Dévice Controller", 10), "Señor D...");
+    assert_eq!(truncate_str("ééééé", 2), "...");
+}

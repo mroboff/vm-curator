@@ -1035,9 +1035,12 @@ impl App {
     /// that were auto-included (empty on remove, boot-VGA, or when nothing else
     /// shares the group).
     pub fn toggle_pci_device(&mut self, index: usize) -> Vec<usize> {
-        // Don't allow selecting boot VGA
+        // Don't allow selecting boot VGA, or infrastructure (host bridge,
+        // PCI bridges, SMBus...): passing those through takes the host down.
+        // The PCI screen hides them, but its cursor starts on index 0, which
+        // is normally the host bridge.
         if let Some(device) = self.pci_devices.get(index) {
-            if device.is_boot_vga {
+            if device.is_boot_vga || device.is_infrastructure() {
                 return Vec::new();
             }
         }

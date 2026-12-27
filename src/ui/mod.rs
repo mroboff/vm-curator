@@ -996,7 +996,8 @@ fn handle_management(app: &mut App, key: KeyEvent) -> Result<()> {
                             // itself (before sibling auto-add) so auto-added
                             // devices count as unsaved changes (#52).
                             let auto_added = app.restore_pci_selections();
-                            app.selected_menu_item = 0;
+                            app.selected_menu_item =
+                                screens::pci_passthrough::first_relevant_index(app);
                             app.push_screen(Screen::PciPassthrough);
                             if auto_added > 0 {
                                 app.set_status(format!(
@@ -3552,5 +3553,46 @@ mod tests {
             assert_eq!(app.script_editor_lines[1], "ü日本");
             assert_eq!(app.script_editor_cursor, (1, 1));
         }
+    }
+
+    fn pci(addr: &str, class_code: u32, group: u32) -> crate::hardware::PciDevice {
+        crate::hardware::PciDevice {
+            address: addr.to_string(),
+            vendor_id: 0x10de,
+            device_id: 0x2860,
+            class_code,
+            vendor_name: "Vendor".to_string(),
+            device_name: "Device".to_string(),
+            driver: None,
+            iommu_group: Some(group),
+            is_boot_vga: false,
+            subsystem_vendor_id: 0,
+            subsystem_device_id: 0,
+        }
+    }
+
+    /// The PCI screen's cursor used to start on index 0 - normally the host
+    /// bridge, which the list hides - and Space selected it.
+    #[test]
+    fn pci_space_cannot_select_hidden_host_bridge() {
+        let (_dir, mut app) = test_app();
+        app.pci_devices = vec![
+            pci("0000:00:00.0", 0x060000, 0), // host bridge
+            pci("0000:04:00.0", 0x030000, 7), // GPU
+        ];
+        app.selected_pci_devices.clear();
+        app.config.enable_multi_gpu_passthrough = true;
+        app.screen = Screen::PciPassthrough;
+
+        // Stale cursor on the hidden device: Space must not select it.
+        app.selected_menu_item = 0;
+        screens::pci_passthrough::handle_key(&mut app, press(KeyCode::Char(' '))).unwrap();
+        assert!(app.selected_pci_devices.is_empty());
+
+        // And the model refuses infrastructure outright.
+        assert!(app.toggle_pci_device(0).is_empty());
+        assert!(app.selected_pci_devices.is_empty());
+
+        assert_eq!(screens::pci_passthrough::first_relevant_index(&app), 1);
     }
 }
