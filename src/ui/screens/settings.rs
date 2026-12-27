@@ -559,21 +559,17 @@ fn render_multi_gpu_validation(frame: &mut Frame, area: Rect, status: &MultiGpuP
         // Show first error as hint
         if let Some(error) = status.errors.first() {
             lines.push(Line::from(""));
-            // Truncate long errors to fit panel
-            let hint = if error.len() > 35 {
-                format!("{}...", &error[..32])
-            } else {
-                error.clone()
-            };
+            // Shown in full and wrapped: the hint usually ends with the
+            // command to run, which a "..." truncation cut off (issue #115).
             lines.push(Line::from(Span::styled(
-                hint,
+                error.clone(),
                 Style::default().fg(Color::DarkGray),
             )));
         }
     }
 
     let text = Text::from(lines);
-    let paragraph = Paragraph::new(text);
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
     frame.render_widget(paragraph, inner);
 }
 
