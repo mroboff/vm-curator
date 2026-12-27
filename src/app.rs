@@ -464,13 +464,27 @@ impl App {
         let network_caps = crate::commands::qemu_system::detect_network_capabilities();
 
         // Detect display capabilities for each available emulator
+        // Each probe starts a QEMU binary (`-display help`); run them side by
+        // side instead of one after another so startup waits for the slowest
+        // one only.
         let mut display_capabilities = HashMap::new();
-        for emulator in crate::commands::qemu_system::list_available_emulators() {
-            let displays = crate::commands::qemu_system::get_supported_displays(&emulator);
-            if !displays.is_empty() {
-                display_capabilities.insert(emulator, displays);
+        let emulators = crate::commands::qemu_system::list_available_emulators();
+        std::thread::scope(|scope| {
+            let probes: Vec<_> = emulators
+                .iter()
+                .map(|emulator| {
+                    scope.spawn(move || {
+                        crate::commands::qemu_system::get_supported_displays(emulator)
+                    })
+                })
+                .collect();
+            for (emulator, probe) in emulators.iter().zip(probes) {
+                let displays = probe.join().unwrap_or_default();
+                if !displays.is_empty() {
+                    display_capabilities.insert(emulator.clone(), displays);
+                }
             }
-        }
+        });
 
         // Spawn background VM status detection thread
         let (vm_status_tx, vm_status_rx) = mpsc::channel();

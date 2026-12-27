@@ -47,3 +47,24 @@ fn write_private_file_is_exclusive_and_private() {
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&victim).unwrap();
 }
+
+#[test]
+fn find_in_path_matches_shell_lookup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // `sh` is on PATH wherever these tests can run.
+    let sh = find_in_path("sh").expect("sh on PATH");
+    assert!(sh.is_absolute() && sh.ends_with("sh"));
+    assert!(find_in_path("definitely-not-a-real-command-xyz").is_none());
+    assert!(find_in_path("").is_none());
+
+    // Paths are checked directly, and a non-executable file does not count.
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("tool");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    assert!(find_in_path(tool.to_str().unwrap()).is_none());
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(find_in_path(tool.to_str().unwrap()), Some(tool));
+    // A directory is not an executable.
+    assert!(find_in_path(dir.path().to_str().unwrap()).is_none());
+}

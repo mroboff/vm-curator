@@ -382,13 +382,7 @@ fn try_pkexec_install(temp_path: &str, rules_path: &str) -> Option<bool> {
     use std::process::Command;
 
     // Check if pkexec is available
-    if Command::new("which")
-        .arg("pkexec")
-        .output()
-        .ok()?
-        .status
-        .success()
-    {
+    if crate::fs::find_in_path("pkexec").is_some() {
         // Use pkexec to copy the file
         let status = Command::new("pkexec")
             .args(["cp", temp_path, rules_path])
@@ -405,15 +399,7 @@ fn try_sudo_install(temp_path: &str, rules_path: &str) -> Option<bool> {
     use std::process::{Command, Stdio};
 
     // Check if sudo is available
-    if !Command::new("which")
-        .arg("sudo")
-        .output()
-        .ok()?
-        .status
-        .success()
-    {
-        return None;
-    }
+    crate::fs::find_in_path("sudo")?;
 
     // Use sudo with -A flag to use SSH_ASKPASS or similar for password prompt
     // If that fails, try regular sudo which will use the terminal

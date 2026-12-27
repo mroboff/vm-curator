@@ -1377,12 +1377,7 @@ fn spawn_script_in_terminal(script_path: &str, with_sudo: bool) -> bool {
     ];
 
     for (term, prefix) in terminals {
-        if !Command::new("which")
-            .arg(term)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
+        if crate::fs::find_in_path(term).is_none() {
             continue;
         }
         let mut args: Vec<&str> = prefix.to_vec();

@@ -27,11 +27,7 @@ pub fn is_emulator_available(emulator: &str) -> bool {
     if !crate::vm::create::is_valid_emulator(emulator) {
         return false;
     }
-    Command::new("which")
-        .arg(emulator)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    crate::fs::find_in_path(emulator).is_some()
 }
 
 /// List available QEMU emulators on the system
@@ -163,12 +159,7 @@ fn is_valid_display_backend(name: &str) -> bool {
 /// Checks for `remote-viewer` (from virt-viewer package) or `virt-viewer`.
 pub fn is_spice_viewer_available() -> bool {
     for viewer in &["remote-viewer", "virt-viewer"] {
-        if Command::new("which")
-            .arg(viewer)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
+        if crate::fs::find_in_path(viewer).is_some() {
             return true;
         }
     }
@@ -181,9 +172,8 @@ pub fn get_kvm_info() -> Option<String> {
         return None;
     }
 
-    let output = Command::new("lsmod").output().ok()?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    // /proc/modules has the same first column as `lsmod`, without a process.
+    let stdout = std::fs::read_to_string("/proc/modules").unwrap_or_default();
     for line in stdout.lines() {
         if line.starts_with("kvm_intel") || line.starts_with("kvm_amd") {
             return Some(line.split_whitespace().next()?.to_string());
@@ -274,25 +264,16 @@ fn is_bridge_helper_configured(path: &Path) -> bool {
 
 /// List bridges currently on the system
 fn list_system_bridges() -> Vec<String> {
-    let output = match Command::new("ip")
-        .args(["-o", "link", "show", "type", "bridge"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut bridges = Vec::new();
-    for line in stdout.lines() {
-        // Format: "N: bridgename: <FLAGS> ..."
-        if let Some(name) = line.split(':').nth(1) {
-            let name = name.trim();
-            if !name.is_empty() {
-                bridges.push(name.to_string());
-            }
-        }
-    }
+    // A bridge is any interface with a `bridge` directory in sysfs; this is
+    // what `ip link show type bridge` reports, without spawning it.
+    let mut bridges: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join("bridge").is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    bridges.sort();
     bridges
 }
 

@@ -178,6 +178,33 @@ pub fn write_private_file(
     Ok(path)
 }
 
+/// Locate an executable the way a shell would, without spawning `which`.
+///
+/// A name containing `/` is checked as a path; otherwise each `$PATH` entry
+/// is tried in order. Only regular files with an execute bit count.
+pub fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn is_executable(path: &Path) -> bool {
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        let path = std::path::PathBuf::from(name);
+        return is_executable(&path).then_some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
 #[cfg(test)]
 #[path = "tests/fs.rs"]
 mod tests;

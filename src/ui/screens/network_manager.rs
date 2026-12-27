@@ -569,12 +569,7 @@ fn run_script_in_terminal(script: &std::path::Path) -> std::result::Result<(), S
     ];
 
     for (term, args) in terminals {
-        let found = std::process::Command::new("which")
-            .arg(term)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !found {
+        if crate::fs::find_in_path(term).is_none() {
             continue;
         }
         let mut cmd = std::process::Command::new(term);
