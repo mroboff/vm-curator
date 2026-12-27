@@ -631,6 +631,41 @@ pub struct NetworkSettingsState {
     pub editing_port_forwards: bool,
     pub pf_selected: usize,
     pub adding_pf: Option<AddingPortForward>,
+    /// The settings as they were when the screen opened (see
+    /// [`Self::snapshot`]); `None` means "not tracked".
+    pub saved: Option<NetworkSettingsSnapshot>,
+    /// Set after a first Esc with unsaved changes; a second Esc discards.
+    pub confirm_discard: bool,
+}
+
+/// The values the Network Settings screen writes to `launch.sh`:
+/// model, backend, bridge, port forwards, MAC address.
+pub type NetworkSettingsSnapshot = (
+    String,
+    String,
+    Option<String>,
+    Vec<PortForward>,
+    Option<String>,
+);
+
+impl NetworkSettingsState {
+    /// The values that Save would write.
+    pub fn snapshot(&self) -> NetworkSettingsSnapshot {
+        (
+            self.model.clone(),
+            self.backend.clone(),
+            self.bridge_name.clone(),
+            self.port_forwards.clone(),
+            self.mac_address.clone(),
+        )
+    }
+
+    /// Whether the screen holds changes that have not been written yet.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_some_and(|saved| *saved != self.snapshot())
+    }
 }
 
 /// State when adding a new port forward rule

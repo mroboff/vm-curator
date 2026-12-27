@@ -1045,20 +1045,23 @@ fn handle_management(app: &mut App, key: KeyEvent) -> Result<()> {
                                     net.map(|n| n.port_forwards.clone()).unwrap_or_default();
                                 let mac_address = net.and_then(|n| n.mac_address.clone());
 
-                                app.network_settings_state =
-                                    Some(crate::app::NetworkSettingsState {
-                                        model,
-                                        backend,
-                                        bridge_name,
-                                        port_forwards,
-                                        mac_address: mac_address.clone(),
-                                        mac_edit_buffer: mac_address.unwrap_or_default(),
-                                        editing_mac: false,
-                                        selected_field: 0,
-                                        editing_port_forwards: false,
-                                        pf_selected: 0,
-                                        adding_pf: None,
-                                    });
+                                let mut state = crate::app::NetworkSettingsState {
+                                    model,
+                                    backend,
+                                    bridge_name,
+                                    port_forwards,
+                                    mac_address: mac_address.clone(),
+                                    mac_edit_buffer: mac_address.unwrap_or_default(),
+                                    editing_mac: false,
+                                    selected_field: 0,
+                                    editing_port_forwards: false,
+                                    pf_selected: 0,
+                                    adding_pf: None,
+                                    saved: None,
+                                    confirm_discard: false,
+                                };
+                                state.saved = Some(state.snapshot());
+                                app.network_settings_state = Some(state);
                                 app.push_screen(Screen::NetworkSettings);
                             }
                         }
