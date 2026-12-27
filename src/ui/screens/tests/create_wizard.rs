@@ -160,3 +160,20 @@ fn snap_focus_to_visible_keeps_visible_focus_put() {
     assert_eq!(snap_focus_to_visible(4, &cfg), 4);
     assert_eq!(snap_focus_to_visible(16, &cfg), 16);
 }
+
+#[test]
+fn truncate_path_start_is_width_and_utf8_safe() {
+    assert_eq!(truncate_path_start("/a/b.img", 20), "/a/b.img");
+    assert_eq!(
+        truncate_path_start("/home/user/disk.img", 11),
+        "...disk.img"
+    );
+    assert_eq!(
+        truncate_path_start("/home/üser/dïsk.img", 11),
+        "...dïsk.img"
+    );
+    // Narrower than the ellipsis, down to zero width: no panic.
+    for width in 0..4 {
+        let _ = truncate_path_start("/home/üser/dïsk.img", width);
+    }
+}

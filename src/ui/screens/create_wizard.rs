@@ -1708,12 +1708,8 @@ fn render_existing_disk_mode(app: &App, frame: &mut Frame, area: Rect) {
     let browse_text = if let Some(ref path) = state.existing_disk_path {
         let path_str = path.display().to_string();
         // Truncate path if too long
-        let max_len = browse_inner.width as usize - 2;
-        let display = if path_str.len() > max_len {
-            format!("...{}", &path_str[path_str.len() - max_len + 3..])
-        } else {
-            path_str
-        };
+        let display =
+            truncate_path_start(&path_str, (browse_inner.width as usize).saturating_sub(2));
         Paragraph::new(display).style(Style::default().fg(Color::Green))
     } else {
         let prefix = if browse_focused { "> " } else { "  " };
@@ -3728,6 +3724,20 @@ fn launch_created_vm(app: &mut App) -> Result<()> {
         crate::vm::launch_vm_sync(vm, &options)?;
     }
     Ok(())
+}
+
+/// Shorten a path to at most `max_len` characters by dropping its start
+/// ("...tail/of/path"). Counts characters and tolerates any width: the old
+/// inline version underflowed on a narrow terminal and sliced at byte
+/// offsets, panicking on non-ASCII paths.
+fn truncate_path_start(path: &str, max_len: usize) -> String {
+    let len = path.chars().count();
+    if len <= max_len {
+        return path.to_string();
+    }
+    let keep = max_len.saturating_sub(3);
+    let tail: String = path.chars().skip(len - keep).collect();
+    format!("...{tail}")
 }
 
 /// Open a URL in the default browser
