@@ -219,6 +219,10 @@ fn test_map_emulator_path() {
 fn test_convert_memory_to_kib() {
     assert_eq!(convert_memory_to_kib(2097152, "KiB"), 2097152);
     assert_eq!(convert_memory_to_kib(2048, "MiB"), 2048 * 1024);
+    // SI units: 2048 MB = 2_048_000_000 bytes. This used to come out 1000x
+    // too small (2048 MB -> 2000 KiB, i.e. a 1 MiB guest).
+    assert_eq!(convert_memory_to_kib(2048, "MB"), 2_000_000);
+    assert_eq!(convert_memory_to_kib(4, "GB"), 3_906_250);
     assert_eq!(convert_memory_to_kib(2, "GiB"), 2 * 1024 * 1024);
 }
 

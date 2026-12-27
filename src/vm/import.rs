@@ -422,10 +422,10 @@ fn convert_memory_to_kib(val: u64, unit: &str) -> u64 {
         "b" | "bytes" => val / 1024,
         "KB" => val,
         "KiB" | "k" => val,
-        "MB" => val * 1000 / 1024,
-        "MiB" | "M" => val * 1024,
-        "GB" => val * 1000 * 1000 / 1024,
-        "GiB" | "G" => val * 1024 * 1024,
+        "MB" => val.saturating_mul(1000 * 1000) / 1024,
+        "MiB" | "M" => val.saturating_mul(1024),
+        "GB" => val.saturating_mul(1000 * 1000 * 1000) / 1024,
+        "GiB" | "G" => val.saturating_mul(1024 * 1024),
         _ => val, // default KiB
     }
 }
