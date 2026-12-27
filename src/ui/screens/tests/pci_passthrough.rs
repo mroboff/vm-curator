@@ -155,7 +155,7 @@ fn generate_pci_section_mirrors_output_to_log() {
         section
     );
     assert!(
-        section.contains(r#"_pci_elevated "$bind_cmds" 2>&1 | tee -a "$PCI_LOG""#),
+        section.contains(r#"_pci_elevated "$bind_cmds$access_cmds" 2>&1 | tee -a "$PCI_LOG""#),
         "elevated bind output not mirrored to log: {}",
         section
     );
@@ -241,4 +241,27 @@ fn generate_pci_section_restore_does_not_silence_pkexec() {
         "restore_pci still silences pkexec stderr: {}",
         section
     );
+}
+
+/// Issue #116: QEMU runs as the invoking user, so the elevated bind step must
+/// also hand over the /dev/vfio group nodes and lift the memlock limit.
+#[test]
+fn generate_pci_section_grants_user_access_to_vfio_groups() {
+    let gpu = nvidia_gpu("0000:04:00.0", 38);
+    let section = generate_pci_section(&[&gpu]);
+
+    assert!(section.contains("_vfio_access_cmds() {"));
+    assert!(section.contains("chown '$(id -u)' '$node'"));
+    assert!(section.contains("prlimit --pid $$ --memlock=unlimited:unlimited"));
+    // Granted in the same elevated call as the bind: one auth prompt.
+    assert!(section.contains("_pci_elevated \"$bind_cmds$access_cmds\""));
+    // Devices already on vfio-pci (early-bound) still need the grant.
+    assert!(section.contains("if (( need_bind )) || ! _vfio_access_ok; then"));
+}
+
+#[test]
+fn truncate_str_cuts_on_character_boundaries() {
+    assert_eq!(truncate_str("short", 10), "short");
+    assert_eq!(truncate_str("Señor Dévice Controller", 10), "Señor D...");
+    assert_eq!(truncate_str("ééééé", 2), "...");
 }

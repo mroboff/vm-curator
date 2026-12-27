@@ -5,6 +5,15 @@ fn test_extract_memory() {
     assert_eq!(extract_memory("-m 512"), Some(512));
     assert_eq!(extract_memory("-m 2G"), Some(2048));
     assert_eq!(extract_memory("qemu -m 1024 -cpu host"), Some(1024));
+
+    // A bare value is MiB (QEMU's default unit), and an explicit M suffix
+    // must not be mistaken for GiB. DOS/retro profiles use 8/16/32M.
+    assert_eq!(extract_memory("-m 16"), Some(16));
+    assert_eq!(extract_memory("-m 16M"), Some(16));
+    assert_eq!(extract_memory("-m 32m"), Some(32));
+    assert_eq!(extract_memory("-m 512M"), Some(512));
+    assert_eq!(extract_memory("-m 4G"), Some(4096));
+    assert_eq!(extract_memory("-m 1024K"), Some(1));
 }
 
 #[test]
@@ -27,6 +36,12 @@ fn test_extract_vga() {
         extract_vga("VM_CURATOR_VIDEO_ARGS=(-vga std)"),
         Some(VgaType::Std)
     );
+    assert_eq!(
+        extract_vga("VM_CURATOR_VIDEO_ARGS=(-device virtio-vga-gl)"),
+        Some(VgaType::Virtio)
+    );
+    assert_eq!(extract_vga("-device qxl-vga,id=video0"), Some(VgaType::Qxl));
+    assert_eq!(extract_vga("-device VGA"), Some(VgaType::Std));
 }
 
 #[test]
@@ -305,4 +320,125 @@ esac
         .collect();
     assert!(!paths.iter().any(|p| p.contains('$')));
     assert!(paths.iter().any(|p| p.ends_with("openwrt.raw")));
+}
+
+/// An unclosed quote (a value continued on the next line) or non-ASCII text
+/// used to panic here, which took down the TUI and every CLI command at
+/// startup because discovery parses every launch.sh.
+#[test]
+fn test_extract_quoted_value_never_panics() {
+    assert_eq!(extract_quoted_value("\""), "");
+    assert_eq!(extract_quoted_value("\"é"), "é");
+    assert_eq!(extract_quoted_value("\"Café VM\" # note"), "Café VM");
+    assert_eq!(
+        extract_quoted_value("\"$(dirname \"$0\")/disk.img\""),
+        "$(dirname \"$0\")/disk.img"
+    );
+    assert_eq!(extract_quoted_value("'ünï' x"), "ünï");
+    assert_eq!(extract_quoted_value("plain # c"), "plain");
+}
+
+#[test]
+fn test_expand_variables_prefers_longest_name() {
+    let mut vars = HashMap::new();
+    vars.insert("DISK".to_string(), "a.img".to_string());
+    vars.insert("DISK_2".to_string(), "b.img".to_string());
+    let dir = Path::new("/vm");
+    for _ in 0..20 {
+        assert_eq!(expand_variables("$DISK_2", &vars, dir), "b.img");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Disk format detection without qemu-img
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_sniff_disk_header_recognises_common_formats() {
+    let mut qcow2 = b"QFI\xfb".to_vec();
+    qcow2.extend_from_slice(&3u32.to_be_bytes());
+    assert_eq!(sniff_disk_header(&qcow2), Some(DiskFormat::Qcow2));
+
+    let mut qcow1 = b"QFI\xfb".to_vec();
+    qcow1.extend_from_slice(&1u32.to_be_bytes());
+    assert_eq!(
+        sniff_disk_header(&qcow1),
+        Some(DiskFormat::Other("qcow".into()))
+    );
+
+    assert_eq!(sniff_disk_header(b"KDMV\x01\0\0\0"), Some(DiskFormat::Vmdk));
+
+    let mut vdi = vec![0u8; 0x44];
+    vdi[..4].copy_from_slice(b"<<< ");
+    vdi[0x40..0x44].copy_from_slice(&[0x7f, 0x10, 0xda, 0xbe]);
+    assert_eq!(sniff_disk_header(&vdi), Some(DiskFormat::Vdi));
+
+    assert_eq!(
+        sniff_disk_header(b"vhdxfile"),
+        Some(DiskFormat::Other("vhdx".into()))
+    );
+    // Raw images, empty and short files have no magic.
+    assert_eq!(sniff_disk_header(&[0u8; 72]), None);
+    assert_eq!(sniff_disk_header(b""), None);
+    assert_eq!(sniff_disk_header(b"QF"), None);
+}
+
+#[test]
+fn test_declared_drive_format() {
+    assert_eq!(
+        declared_drive_format("-drive file=\"$DISK\",format=qcow2,if=virtio"),
+        Some("qcow2")
+    );
+    assert_eq!(
+        declared_drive_format("-drive if=pflash,format=raw,readonly=on,file=/x/OVMF_CODE.fd"),
+        Some("raw")
+    );
+    assert_eq!(declared_drive_format("-drive file=a.img,if=ide"), None);
+    assert_eq!(
+        declared_drive_format("-drive file=a.img,backing_format=qcow2"),
+        None
+    );
+}
+
+/// The real format wins over a misleading extension, firmware and media are
+/// classified from the script alone, and none of it needs qemu-img.
+#[test]
+fn test_guess_disk_format_uses_header_then_declaration_then_extension() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut qcow2 = b"QFI\xfb".to_vec();
+    qcow2.extend_from_slice(&3u32.to_be_bytes());
+    qcow2.resize(4096, 0);
+    let mislabelled = dir.path().join("disk.img");
+    std::fs::write(&mislabelled, &qcow2).unwrap();
+    assert_eq!(
+        guess_disk_format(&mislabelled, DiskRole::System, Some("raw")),
+        DiskFormat::Qcow2
+    );
+
+    let raw = dir.path().join("data.bin");
+    std::fs::write(&raw, vec![0u8; 4096]).unwrap();
+    assert_eq!(
+        guess_disk_format(&raw, DiskRole::System, Some("raw")),
+        DiskFormat::Raw
+    );
+    assert_eq!(
+        guess_disk_format(&raw, DiskRole::System, None),
+        DiskFormat::Raw
+    );
+
+    // Firmware and media are not opened at all: a missing file still resolves.
+    let missing_fw = dir.path().join("OVMF_CODE.fd");
+    assert_eq!(
+        guess_disk_format(&missing_fw, DiskRole::Firmware, Some("qcow2")),
+        DiskFormat::Qcow2
+    );
+    assert_eq!(
+        guess_disk_format(&dir.path().join("install.iso"), DiskRole::Media, None),
+        DiskFormat::from_extension("iso")
+    );
+    assert_eq!(
+        guess_disk_format(Path::new("/dev/sdz"), DiskRole::System, None),
+        DiskFormat::Raw
+    );
 }

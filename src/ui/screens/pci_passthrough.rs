@@ -504,10 +504,13 @@ fn is_device_in_gpu_group(device: &PciDevice, all_devices: &[PciDevice]) -> bool
 
 /// Truncate a string to max_len characters, adding "..." if truncated
 fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    // Count and cut by characters: slicing at a byte offset panics when a
+    // pci.ids name has a multi-byte character at the cut.
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+        let cut: String = s.chars().take(max_len.saturating_sub(3)).collect();
+        format!("{cut}...")
     }
 }
 
@@ -569,6 +572,14 @@ pub fn handle_key(app: &mut App, key: crossterm::event::KeyEvent) -> anyhow::Res
             }
         }
         KeyCode::Char(' ') => {
+            // Only devices shown in the list can be toggled. The cursor can
+            // point at a hidden one (e.g. right after the screen opens).
+            if !relevant_indices.contains(&app.selected_menu_item) {
+                if let Some(&first) = relevant_indices.first() {
+                    app.selected_menu_item = first;
+                }
+                return Ok(());
+            }
             // Space is the sole toggle; Enter saves (see below) so pressing
             // Enter to "confirm" a selection no longer toggles it back off (#52).
             let added_siblings = app.toggle_pci_device(app.selected_menu_item);
@@ -612,21 +623,6 @@ pub fn handle_key(app: &mut App, key: crossterm::event::KeyEvent) -> anyhow::Res
             }
         }
         KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Enter => {
-            // Pre-save viability check: if any selected device's IOMMU group has
-            // unselected non-infrastructure siblings, QEMU will refuse to start with
-            // "Group N is not viable." Refuse to save and tell the user how to fix it.
-            let gaps = app.pci_viability_gaps();
-            if !gaps.is_empty() {
-                let summary: Vec<String> = gaps
-                    .iter()
-                    .map(|(addr, missing)| format!("{} needs [{}]", addr, missing.join(", ")))
-                    .collect();
-                app.set_status(format!(
-                    "IOMMU group not viable — press 'a' to auto-include siblings, or select manually. {}",
-                    summary.join("; ")
-                ));
-                return Ok(());
-            }
             save_selection_and_report(app);
         }
         KeyCode::Char('p') | KeyCode::Char('P') if gpu_enabled => {
@@ -642,9 +638,36 @@ pub fn handle_key(app: &mut App, key: crossterm::event::KeyEvent) -> anyhow::Res
     Ok(())
 }
 
+/// Index of the first device the screen lists, for the initial cursor.
+pub(crate) fn first_relevant_index(app: &App) -> usize {
+    let gpu_enabled = app.config.enable_multi_gpu_passthrough;
+    app.pci_devices
+        .iter()
+        .position(|d| is_relevant_pci_device(d, gpu_enabled, &app.pci_devices))
+        .unwrap_or(0)
+}
+
 /// Save the current PCI selection to launch.sh and report the outcome via the
 /// status line. Shared by the `s` key and the unsaved-changes prompt.
 pub(crate) fn save_selection_and_report(app: &mut App) {
+    // Pre-save viability check: if any selected device's IOMMU group has
+    // unselected non-infrastructure siblings, QEMU will refuse to start with
+    // "Group N is not viable." Refuse to save and tell the user how to fix it.
+    // This lives here, not in the key handler, so the unsaved-changes prompt's
+    // Save cannot bypass it; the selection stays dirty and the screen open.
+    let gaps = app.pci_viability_gaps();
+    if !gaps.is_empty() {
+        let summary: Vec<String> = gaps
+            .iter()
+            .map(|(addr, missing)| format!("{} needs [{}]", addr, missing.join(", ")))
+            .collect();
+        app.set_status(format!(
+            "IOMMU group not viable — press 'a' to auto-include siblings, or select manually. {}",
+            summary.join("; ")
+        ));
+        return;
+    }
+
     match save_pci_passthrough(app) {
         Ok(count) => {
             let mut status_msg = if count > 0 {
@@ -863,6 +886,7 @@ fi
     // rebinds the device straight to vfio-pci.
     // The commands are still concatenated into ONE elevated invocation so there
     // is only a single auth prompt.
+    section.push_str(crate::vm::lifecycle::VFIO_ACCESS_HELPERS);
     section.push_str(r#"bind_vfio() {
     local bind_cmds=""
     local need_bind=0
@@ -917,9 +941,20 @@ fi
         fi
         bind_cmds+="echo '$dev' > /sys/bus/pci/drivers_probe 2>/dev/null; "
     done
-    if (( need_bind )); then
-        _pci_log "Binding PCI devices to vfio-pci (root required — expect one auth prompt)..."
-        _pci_elevated "$bind_cmds" 2>&1 | tee -a "$PCI_LOG"
+    # QEMU runs as this user, not root: it also needs access to the devices'
+    # /dev/vfio group nodes and an unlimited locked-memory limit (issue #116).
+    # Both are granted in the same elevated call, so there is still one prompt.
+    local access_cmds=""
+    if (( need_bind )) || ! _vfio_access_ok; then
+        access_cmds=$(_vfio_access_cmds)
+    fi
+    if (( need_bind )) || [[ -n "$access_cmds" ]]; then
+        if (( need_bind )); then
+            _pci_log "Binding PCI devices to vfio-pci (root required — expect one auth prompt)..."
+        else
+            _pci_log "Granting this user access to the VFIO devices (root required — expect one auth prompt)..."
+        fi
+        _pci_elevated "$bind_cmds$access_cmds" 2>&1 | tee -a "$PCI_LOG"
         if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
             _pci_log "ERROR: elevated bind step failed — see $PCI_LOG"
             return 1
@@ -938,8 +973,9 @@ fi
                 return 1
             fi
         done
-        _pci_log "All PCI devices bound to vfio-pci."
+        (( need_bind )) && _pci_log "All PCI devices bound to vfio-pci."
     fi
+    return 0
 }
 "#,
     );

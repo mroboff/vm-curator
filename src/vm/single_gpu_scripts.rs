@@ -288,11 +288,53 @@ fn extract_quoted_value(line: &str, prefix: &str) -> Option<String> {
     }
 }
 
+/// The start and restore scripts run as root, so every value written into
+/// them is checked first. PCI addresses, the driver module and the display
+/// manager unit come from sysfs/systemd detection or a saved config file;
+/// none of them may contain anything but the expected characters.
+fn validate_single_gpu_inputs(config: &SingleGpuConfig) -> Result<()> {
+    use crate::hardware::is_valid_pci_address;
+    use crate::vm::create::is_safe_token;
+
+    if !is_valid_pci_address(&config.gpu.address) {
+        anyhow::bail!("Malformed GPU PCI address {:?}", config.gpu.address);
+    }
+    if let Some(audio) = &config.audio {
+        if !is_valid_pci_address(&audio.address) {
+            anyhow::bail!("Malformed audio PCI address {:?}", audio.address);
+        }
+    }
+    let driver = config.original_driver.module_name();
+    if !is_safe_token(driver, "_-", 64) {
+        anyhow::bail!("Unsafe GPU driver module name {:?}", driver);
+    }
+    let dm = config.display_manager.service_name();
+    if !is_safe_token(dm, "_-.@", 64) {
+        anyhow::bail!("Unsafe display manager service name {:?}", dm);
+    }
+    if let Some(rom) = config.gpu_rom.as_deref().filter(|r| !r.is_empty()) {
+        // The ROM path sits inside a double-quoted QEMU option list.
+        if !rom.starts_with('/')
+            || rom
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '$' | '`' | '\\' | ','))
+        {
+            anyhow::bail!(
+                "vBIOS ROM path {:?} must be absolute and must not contain \
+                 quotes, commas, '$', backticks or backslashes",
+                rom
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Generate all single GPU passthrough scripts for a VM
 pub fn generate_single_gpu_scripts(
     vm: &DiscoveredVm,
     config: &SingleGpuConfig,
 ) -> Result<GeneratedScripts> {
+    validate_single_gpu_inputs(config)?;
     let vm_dir = &vm.path;
 
     // Save the config so it can be loaded later for regeneration
@@ -339,8 +381,9 @@ fn generate_start_script(vm: &DiscoveredVm, config: &SingleGpuConfig) -> Result<
         .unwrap_or("");
     let original_driver = config.original_driver.module_name();
     let display_manager = config.display_manager.service_name();
-    let vm_dir = vm.path.display();
-    let vm_name = vm.display_name();
+    // Both land inside double-quoted strings in a script run as root.
+    let vm_dir = crate::vm::create::dq_escape(&vm.path.display().to_string());
+    let vm_name = crate::vm::create::dq_escape(&vm.display_name());
 
     // Read and parse the launch script
     let launch_script = fs::read_to_string(&vm.launch_script)
@@ -876,7 +919,10 @@ fn generate_variable_definitions(vm: &DiscoveredVm, components: &LaunchScriptCom
     if let Some(ref disk_var) = components.disk_var {
         vars.push(disk_var.clone());
     } else if let Some(disk) = vm.config.primary_disk() {
-        vars.push(format!("DISK=\"{}\"", disk.path.display()));
+        vars.push(format!(
+            "DISK=\"{}\"",
+            crate::vm::create::dq_escape(&disk.path.display().to_string())
+        ));
     }
 
     // Note: ISO variable intentionally NOT included - single-GPU passthrough is for
@@ -897,7 +943,10 @@ fn generate_variable_definitions(vm: &DiscoveredVm, components: &LaunchScriptCom
         if let Some(ref tpm_dir) = components.tpm_dir {
             vars.push(format!("TPM_DIR=\"{}\"", tpm_dir));
         } else {
-            vars.push(format!("TPM_DIR=\"{}/tpm\"", vm.path.display()));
+            vars.push(format!(
+                "TPM_DIR=\"{}/tpm\"",
+                crate::vm::create::dq_escape(&vm.path.display().to_string())
+            ));
         }
     }
 
@@ -986,6 +1035,8 @@ fn extract_pci_addresses(pci_args: &[String]) -> Vec<String> {
                 .nth(1)
                 .map(|s| s.split([',', ' ']).next().unwrap_or(s).to_string())
         })
+        // Parsed back out of launch.sh and bound to vfio-pci as root.
+        .filter(|addr| crate::hardware::is_valid_pci_address(addr))
         .collect()
 }
 
@@ -1071,8 +1122,8 @@ fn generate_restore_script(vm: &DiscoveredVm, config: &SingleGpuConfig) -> Strin
         .unwrap_or("");
     let original_driver = config.original_driver.module_name();
     let display_manager = config.display_manager.service_name();
-    let vm_name = vm.display_name();
-    let vm_dir = vm.path.display();
+    let vm_name = crate::vm::create::dq_escape(&vm.display_name());
+    let vm_dir = crate::vm::create::dq_escape(&vm.path.display().to_string());
 
     // Check if TPM is used
     let launch_script = fs::read_to_string(&vm.launch_script).unwrap_or_default();
@@ -1253,8 +1304,6 @@ pub enum SystemSetupResult {
 /// ready-to-import Nix module to the user's config dir and open a terminal
 /// that shows it with rebuild instructions — no root, no `/etc` writes.
 pub fn run_system_setup(gpu_driver: &str) -> SystemSetupResult {
-    let script_path = "/tmp/vm-curator-vfio-setup.sh";
-
     let (script_content, needs_root, module_path) = if is_nixos() {
         let module = generate_nixos_vfio_module(gpu_driver, host_iommu_kernel_params());
         let module_path = match nixos_vfio_module_path() {
@@ -1288,15 +1337,18 @@ pub fn run_system_setup(gpu_driver: &str) -> SystemSetupResult {
         (generate_interactive_setup_script(gpu_driver), true, None)
     };
 
-    // Write the script
-    if let Err(e) = fs::write(script_path, &script_content) {
-        return SystemSetupResult::Error(format!("Failed to write setup script: {}", e));
-    }
-
-    // Make it executable
-    if let Err(e) = fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)) {
-        return SystemSetupResult::Error(format!("Failed to make script executable: {}", e));
-    }
+    // Write the script where only this user can touch it. It is about to be
+    // run with sudo, so a fixed name in world-writable /tmp would let another
+    // local user swap it while the password prompt is up.
+    let script_path = match crate::fs::write_private_file("vfio-setup.sh", &script_content, 0o700) {
+        Ok(path) => path,
+        Err(e) => {
+            return SystemSetupResult::Error(format!("Failed to write setup script: {}", e));
+        }
+    };
+    let Some(script_path) = script_path.to_str() else {
+        return SystemSetupResult::Error("Setup script path is not valid UTF-8".to_string());
+    };
 
     if spawn_script_in_terminal(script_path, needs_root) {
         match module_path {
@@ -1325,12 +1377,7 @@ fn spawn_script_in_terminal(script_path: &str, with_sudo: bool) -> bool {
     ];
 
     for (term, prefix) in terminals {
-        if !Command::new("which")
-            .arg(term)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
+        if crate::fs::find_in_path(term).is_none() {
             continue;
         }
         let mut args: Vec<&str> = prefix.to_vec();
@@ -2117,6 +2164,44 @@ mod tests {
             display_manager: DisplayManager::Gdm,
             gpu_rom,
             hide_kvm: true,
+        }
+    }
+
+    /// The start/restore scripts run as root: hostile values from a saved
+    /// config file must be refused, not written.
+    #[test]
+    fn root_script_inputs_are_validated() {
+        use crate::hardware::{DisplayManager, GpuDriver};
+
+        assert!(validate_single_gpu_inputs(&amd_gpu_config(None)).is_ok());
+        assert!(
+            validate_single_gpu_inputs(&amd_gpu_config(Some("/home/u/my vbios.rom".into())))
+                .is_ok()
+        );
+
+        let mut cfg = amd_gpu_config(None);
+        cfg.gpu.address = "0000:e4:00.0\"; touch /root/pwned; \"".to_string();
+        assert!(validate_single_gpu_inputs(&cfg).is_err());
+
+        let mut cfg = amd_gpu_config(None);
+        cfg.original_driver = GpuDriver::Other("amdgpu; touch /root/pwned".to_string());
+        assert!(validate_single_gpu_inputs(&cfg).is_err());
+
+        let mut cfg = amd_gpu_config(None);
+        cfg.display_manager = DisplayManager::Unknown("gdm $(touch /root/pwned)".to_string());
+        assert!(validate_single_gpu_inputs(&cfg).is_err());
+
+        for rom in [
+            "/x.rom\"; id; \"",
+            "/x$(id).rom",
+            "/x`id`.rom",
+            "/x.rom,x-vga=on",
+            "rel.rom",
+        ] {
+            assert!(
+                validate_single_gpu_inputs(&amd_gpu_config(Some(rom.to_string()))).is_err(),
+                "{rom}"
+            );
         }
     }
 

@@ -10,6 +10,7 @@
 //! intentionally excluded from the public library API (see the crate root docs).
 
 use anyhow::Result;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -257,6 +258,9 @@ pub struct App {
     pub filtered_indices: Vec<usize>,
     /// Visual order of VMs (maps visual position to filtered_idx for hierarchy navigation)
     pub visual_order: Vec<usize>,
+    /// Scroll offset of the VM list as chosen by the last render. Needed to map
+    /// mouse clicks after the list has scrolled; `ListState` owns this internally.
+    pub vm_list_offset: Cell<usize>,
     /// Status message
     pub status_message: Option<String>,
     /// When status message was set (for auto-clearing)
@@ -279,6 +283,9 @@ pub struct App {
     pub background_tx: Sender<BackgroundResult>,
     /// Whether a background operation is in progress
     pub loading: bool,
+    /// What the background operation is doing, shown in a progress popup
+    /// (with the time it started) while input is held back.
+    pub loading_message: Option<(String, Instant)>,
     /// Error dialog content (for detailed errors)
     pub error_detail: Option<String>,
     /// Error dialog scroll position
@@ -378,6 +385,24 @@ pub enum BackgroundResult {
         snapshots: Vec<Snapshot>,
         error: Option<String>,
     },
+    /// The creation wizard finished building a VM (this can copy or move a
+    /// multi-gigabyte disk image, so it runs off the UI thread).
+    VmCreated {
+        vm_name: String,
+        auto_launch: bool,
+        result: std::result::Result<crate::vm::create::CreatedVm, String>,
+    },
+    /// The import wizard finished (may copy multi-gigabyte disks).
+    VmImported {
+        vm_name: String,
+        error: Option<String>,
+    },
+    /// A launch finished its start-up check (which waits ~0.8 s to see
+    /// whether QEMU dies immediately).
+    VmLaunched {
+        vm_id: String,
+        result: crate::vm::lifecycle::LaunchResult,
+    },
 }
 
 impl App {
@@ -439,13 +464,27 @@ impl App {
         let network_caps = crate::commands::qemu_system::detect_network_capabilities();
 
         // Detect display capabilities for each available emulator
+        // Each probe starts a QEMU binary (`-display help`); run them side by
+        // side instead of one after another so startup waits for the slowest
+        // one only.
         let mut display_capabilities = HashMap::new();
-        for emulator in crate::commands::qemu_system::list_available_emulators() {
-            let displays = crate::commands::qemu_system::get_supported_displays(&emulator);
-            if !displays.is_empty() {
-                display_capabilities.insert(emulator, displays);
+        let emulators = crate::commands::qemu_system::list_available_emulators();
+        std::thread::scope(|scope| {
+            let probes: Vec<_> = emulators
+                .iter()
+                .map(|emulator| {
+                    scope.spawn(move || {
+                        crate::commands::qemu_system::get_supported_displays(emulator)
+                    })
+                })
+                .collect();
+            for (emulator, probe) in emulators.iter().zip(probes) {
+                let displays = probe.join().unwrap_or_default();
+                if !displays.is_empty() {
+                    display_capabilities.insert(emulator.clone(), displays);
+                }
             }
-        }
+        });
 
         // Spawn background VM status detection thread
         let (vm_status_tx, vm_status_rx) = mpsc::channel();
@@ -497,6 +536,7 @@ impl App {
             input_mode: InputMode::Normal,
             filtered_indices,
             visual_order,
+            vm_list_offset: Cell::new(0),
             status_message: None,
             status_time: None,
             should_quit: false,
@@ -508,6 +548,7 @@ impl App {
             background_rx,
             background_tx,
             loading: false,
+            loading_message: None,
             error_detail: None,
             error_scroll: 0,
             info_scroll: 0,
@@ -1030,9 +1071,12 @@ impl App {
     /// that were auto-included (empty on remove, boot-VGA, or when nothing else
     /// shares the group).
     pub fn toggle_pci_device(&mut self, index: usize) -> Vec<usize> {
-        // Don't allow selecting boot VGA
+        // Don't allow selecting boot VGA, or infrastructure (host bridge,
+        // PCI bridges, SMBus...): passing those through takes the host down.
+        // The PCI screen hides them, but its cursor starts on index 0, which
+        // is normally the host bridge.
         if let Some(device) = self.pci_devices.get(index) {
-            if device.is_boot_vga {
+            if device.is_boot_vga || device.is_infrastructure() {
                 return Vec::new();
             }
         }
@@ -1127,10 +1171,12 @@ impl App {
         }
     }
 
-    /// Get launch options based on current state
-    pub fn get_launch_options(&self) -> LaunchOptions {
+    /// Launch options for the launch about to happen. The boot mode is a
+    /// one-shot choice made on the Boot Options screen: it is consumed here,
+    /// so a later plain launch cannot silently reuse "Install" or an ISO.
+    pub fn take_launch_options(&mut self) -> LaunchOptions {
         LaunchOptions {
-            boot_mode: self.boot_mode.clone(),
+            boot_mode: std::mem::take(&mut self.boot_mode),
             extra_args: Vec::new(),
             usb_devices: Vec::new(),
             window_size: self.config.default_window_size,
@@ -1165,12 +1211,49 @@ impl App {
         }
     }
 
+    /// Mark a background operation as running: input is held back and a
+    /// progress popup with `message` is drawn until its result arrives.
+    pub fn begin_background(&mut self, message: impl Into<String>) {
+        self.loading = true;
+        self.loading_message = Some((message.into(), Instant::now()));
+    }
+
     /// Check for background operation results (call in event loop)
     pub fn check_background_results(&mut self) {
         // Non-blocking check for results
         while let Ok(result) = self.background_rx.try_recv() {
             self.loading = false;
+            self.loading_message = None;
             match result {
+                BackgroundResult::VmCreated {
+                    vm_name,
+                    auto_launch,
+                    result,
+                } => crate::ui::screens::create_wizard::finish_create(
+                    self,
+                    &vm_name,
+                    auto_launch,
+                    result,
+                ),
+                BackgroundResult::VmImported { vm_name, error } => {
+                    crate::ui::screens::import_wizard::finish_import(self, &vm_name, error)
+                }
+                BackgroundResult::VmLaunched { vm_id, result } => {
+                    if result.success {
+                        // Status polling runs every 3 s; record the PID now so
+                        // reset/delete/resize cannot race a just-launched VM.
+                        if let Some(pid) = result.pid {
+                            self.running_vms.insert(vm_id, pid);
+                        }
+                        self.set_status(format!("Launched: {}", result.vm_name));
+                    } else {
+                        let error_msg = result.error.unwrap_or_else(|| "Unknown error".to_string());
+                        self.show_error(format!(
+                            "Failed to launch {}\n\n{}",
+                            result.vm_name, error_msg
+                        ));
+                    }
+                }
                 BackgroundResult::SnapshotCreated {
                     name,
                     success,
@@ -1242,10 +1325,14 @@ impl App {
     fn match_running_vms(&self, processes: &[QemuProcess]) -> HashMap<String, u32> {
         let mut result = HashMap::new();
         for vm in &self.vms {
+            // `vm.path` may be a symlink while /proc/<pid>/cwd reports the
+            // canonical target. Compare both forms so a symlinked library does
+            // not make a running VM look stopped.
+            let canonical_vm_path = vm.path.canonicalize().ok();
             for proc in processes {
                 if let Some(ref cwd) = proc.cwd {
                     // cwd is available — use it as the authoritative match
-                    if cwd == &vm.path {
+                    if cwd == &vm.path || canonical_vm_path.as_ref() == Some(cwd) {
                         result.insert(vm.id.clone(), proc.pid);
                         break;
                     }

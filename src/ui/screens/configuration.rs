@@ -307,11 +307,7 @@ pub fn render_raw_script(app: &App, frame: &mut Frame) {
                 .unwrap_or("");
 
             // Apply horizontal scroll
-            let visible_line = if h_scroll < line.len() {
-                &line[h_scroll..]
-            } else {
-                ""
-            };
+            let visible_line = &line[crate::ui::char_to_byte(line, h_scroll)..];
 
             // Truncate to visible width
             let display_line: String = visible_line.chars().take(text_width).collect();
@@ -339,7 +335,7 @@ pub fn render_raw_script(app: &App, frame: &mut Frame) {
             if col_in_view < text_width {
                 text_area.x + col_in_view as u16
             } else {
-                text_area.x + text_area.width - 1
+                text_area.x + text_area.width.saturating_sub(1)
             }
         } else {
             text_area.x
@@ -451,11 +447,7 @@ pub fn render_edit_notes(app: &App, frame: &mut Frame) {
                 .map(|s| s.as_str())
                 .unwrap_or("");
 
-            let visible_line = if h_scroll < line.len() {
-                &line[h_scroll..]
-            } else {
-                ""
-            };
+            let visible_line = &line[crate::ui::char_to_byte(line, h_scroll)..];
 
             let display_line: String = visible_line.chars().take(text_width).collect();
 
@@ -481,7 +473,7 @@ pub fn render_edit_notes(app: &App, frame: &mut Frame) {
             if col_in_view < text_width {
                 text_area.x + col_in_view as u16
             } else {
-                text_area.x + text_area.width - 1
+                text_area.x + text_area.width.saturating_sub(1)
             }
         } else {
             text_area.x

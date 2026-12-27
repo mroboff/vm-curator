@@ -88,7 +88,9 @@ pub fn render(app: &App, frame: &mut Frame) {
 
 /// Render system support status
 fn render_system_support(_app: &App, frame: &mut Frame, area: Rect) {
-    let support = check_single_gpu_support();
+    // Drawn every frame: the uncached probe walks sysfs and spawns several
+    // systemctl processes, which used to happen ten times a second here.
+    let support = crate::hardware::check_single_gpu_support_cached();
 
     let mut lines = Vec::new();
 

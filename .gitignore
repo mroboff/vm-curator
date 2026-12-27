@@ -32,6 +32,7 @@ result-*
 
 # AI stuff
 .claude/worktrees
+neon-findings.md
 
 # direnv / nix-direnv cache
 .direnv/

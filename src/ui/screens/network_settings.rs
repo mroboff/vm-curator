@@ -268,8 +268,9 @@ pub fn render(app: &App, frame: &mut Frame) {
     }
 
     // Help
-    let help = Paragraph::new("[Enter] Apply  [Esc] Cancel  [j/k] Navigate  [Left/Right] Change")
-        .style(Style::default().fg(Color::DarkGray))
+    let (help_text, help_color) = main_help_line(ns);
+    let help = Paragraph::new(help_text)
+        .style(Style::default().fg(help_color))
         .alignment(Alignment::Center);
     frame.render_widget(help, chunks[8]);
 }
@@ -342,7 +343,7 @@ fn render_port_forward_editor(
     frame.render_widget(presets, chunks[4]);
 
     // Help
-    let help = Paragraph::new("[a] Add  [d] Delete  [1-5] Preset  [Esc] Done")
+    let help = Paragraph::new("[a] Add  [d] Delete  [1-5] Preset  [Esc] Done (then [s] saves)")
         .style(Style::default().fg(Color::DarkGray))
         .alignment(Alignment::Center);
     frame.render_widget(help, chunks[5]);
@@ -622,10 +623,33 @@ pub fn handle_key(app: &mut App, key: crossterm::event::KeyEvent) -> anyhow::Res
         2
     };
 
+    // A first Esc with unsaved changes only arms the discard prompt; any
+    // other key disarms it again.
+    if key.code != KeyCode::Esc {
+        if let Some(ref mut ns) = app.network_settings_state {
+            ns.confirm_discard = false;
+        }
+    }
+
     match key.code {
         KeyCode::Esc => {
-            app.network_settings_state = None;
-            app.pop_screen();
+            let ask_first = app
+                .network_settings_state
+                .as_ref()
+                .is_some_and(|ns| ns.has_unsaved_changes() && !ns.confirm_discard);
+            if ask_first {
+                if let Some(ref mut ns) = app.network_settings_state {
+                    ns.confirm_discard = true;
+                }
+            } else {
+                app.network_settings_state = None;
+                app.pop_screen();
+            }
+        }
+        // Save from any row. Enter cannot do it on the MAC and Port Forwards
+        // rows, where it opens an editor (issue #119).
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            apply_network_settings(app)?;
         }
         KeyCode::Char('j') | KeyCode::Down => {
             if let Some(ref mut ns) = app.network_settings_state {
@@ -827,6 +851,35 @@ fn cycle_option(current: &mut String, options: &[&str], delta: i32) {
     *current = options[new_idx].to_string();
 }
 
+/// What Enter does on the selected row of the main Network Settings view.
+/// It only saves on the adapter/backend rows (and the bridge row); on the
+/// MAC and Port Forwards rows it opens an editor instead, which is why Save
+/// also has its own key (issue #119).
+fn enter_opens_editor(ns: &NetworkSettingsState) -> bool {
+    let show_pf = ns.backend == "user" || ns.backend == "passt";
+    (ns.selected_field == 2 && ns.backend != "none") || (ns.selected_field == 3 && show_pf)
+}
+
+/// Help line for the main view, and its colour.
+fn main_help_line(ns: &NetworkSettingsState) -> (&'static str, Color) {
+    if ns.confirm_discard {
+        (
+            "Unsaved changes!  [s] Save  [Esc] Discard and close",
+            Color::Yellow,
+        )
+    } else if enter_opens_editor(ns) {
+        (
+            "[s] Save  [Enter] Edit  [Esc] Cancel  [j/k] Navigate",
+            Color::DarkGray,
+        )
+    } else {
+        (
+            "[s/Enter] Save  [Esc] Cancel  [j/k] Navigate  [Left/Right] Change",
+            Color::DarkGray,
+        )
+    }
+}
+
 /// Apply network settings changes to the VM's launch.sh
 fn apply_network_settings(app: &mut App) -> anyhow::Result<()> {
     let ns = app.network_settings_state.as_ref().unwrap().clone();
@@ -862,4 +915,64 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     Rect::new(x, y, width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> NetworkSettingsState {
+        let mut ns = NetworkSettingsState {
+            model: "virtio".to_string(),
+            backend: "user".to_string(),
+            bridge_name: None,
+            port_forwards: Vec::new(),
+            mac_address: None,
+            mac_edit_buffer: String::new(),
+            editing_mac: false,
+            selected_field: 0,
+            editing_port_forwards: false,
+            pf_selected: 0,
+            adding_pf: None,
+            saved: None,
+            confirm_discard: false,
+        };
+        ns.saved = Some(ns.snapshot());
+        ns
+    }
+
+    /// Issue #119: leaving the port-forward editor puts the cursor on the
+    /// Port Forwards row, where Enter reopens the editor instead of saving.
+    /// The help line must not advertise Enter as Save there.
+    #[test]
+    fn help_line_does_not_promise_enter_saves_on_editor_rows() {
+        let mut ns = state();
+        assert!(main_help_line(&ns).0.contains("[s/Enter] Save"));
+
+        for row in [2, 3] {
+            ns.selected_field = row;
+            let (text, _) = main_help_line(&ns);
+            assert!(text.contains("[s] Save"), "row {row}: {text}");
+            assert!(text.contains("[Enter] Edit"), "row {row}: {text}");
+        }
+
+        // With a bridge backend row 3 is the bridge picker, where Enter saves.
+        ns.backend = "bridge".to_string();
+        ns.selected_field = 3;
+        assert!(main_help_line(&ns).0.contains("[s/Enter] Save"));
+    }
+
+    #[test]
+    fn added_port_forward_counts_as_unsaved() {
+        let mut ns = state();
+        assert!(!ns.has_unsaved_changes());
+        ns.port_forwards.push(PortForward {
+            protocol: PortProtocol::Tcp,
+            host_port: 2222,
+            guest_port: 22,
+        });
+        assert!(ns.has_unsaved_changes());
+        ns.confirm_discard = true;
+        assert!(main_help_line(&ns).0.contains("Unsaved changes"));
+    }
 }

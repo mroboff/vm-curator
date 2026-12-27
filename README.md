@@ -2,41 +2,32 @@
 
 A fast and friendly Rust TUI for managing desktop QEMU/KVM virtual machines — with 3D acceleration, GPU and physical-disk passthrough, managed virtual networks, VM import, and 130+ pre-configured OS profiles!
 
+> ### 🎄 Happy Holidays from vm-curator!
+>
+> To everyone who filed an issue, sent a pull request, audited the code, packaged vm-curator for their distro, sponsored the project, or simply told a friend about it this year: **thank you, from the bottom of my heart.** This started as a personal tool for getting 3D-accelerated VMs without the ceremony, and it has grown into something far better than I could have built alone — because of you.
+>
+> I hope the season brings you rest, warmth, and time with the people you love. There is a lot I am excited to build in **2027**, and I can't wait to share it with you. Here's to a wonderful new year!
+>
+> — Mark
+
 ### Changelog
 
-**v1.5.0**
-- **Virtual Disk Resize** (thanks @HenriqueCrj, #94): New **Resize Storage** management action grows a VM's raw or qcow2 system disk in place with `qemu-img resize` — with a disk picker for multi-disk VMs, refusing to shrink, to touch physical disks or firmware images, or to resize a running VM; expand the guest partition afterwards
-- **Fix Duplicated Disks in VM Info** (thanks @adonespitogo, #86): Disk parsing is scoped to the default boot invocation of `launch.sh`, so drives from the `--install`/`--cdrom` branches no longer show up as duplicates or literal `$2` paths
-- **Fix VMs on a Managed Network Losing Connectivity** (thanks @adonespitogo, #87): `net-up.sh` now tells NetworkManager to leave vm-curator's bridges and tap devices unmanaged, so it can no longer silently detach a VM's tap from the bridge
-- **Find `qemu-bridge-helper` on NixOS** (thanks @pimkoter, #89): The bridge-helper lookup also checks `/run/wrappers/bin`
-- **UEFI Firmware Detection Without libvirt (NixOS)**: Firmware lookup now falls back to the edk2 images QEMU bundles in its own data directory (`qemu-system-x86_64 -L help`), so UEFI and Windows 11 VMs boot on a plain NixOS host without `virtualisation.libvirtd`; a new `VM_CURATOR_OVMF_DIR` variable overrides auto-detection anywhere
-- **Fix `OVMF_VARS.fd: Permission denied` on NixOS**: The per-VM UEFI variables copy inherited the Nix store's read-only mode; generated scripts now `chmod u+w` it, and launching repairs VMs created before the fix
-- **Single-GPU Passthrough Setup for NixOS**: The one-time setup writes a self-contained Nix module to `~/.config/vm-curator/single-gpu-vfio.nix` with import/rebuild instructions instead of dropping files in `/etc/modprobe.d` and hunting for an initramfs tool; it also offers to remove stray files from an earlier run
-- **Fix Single-GPU Start Script Not Killing niri/Hyprland**: Both compositors are now matched (`Hyprland` is capitalised), so the GPU driver can actually unload on those desktops
-- **Per-VM Launch Log**: Every launch writes `<vm>/qemu.log` (timestamp, exact command, and everything QEMU prints for the life of the VM; previous run kept as `qemu.log.old`), and launch failures now point at it
-- **Fix Generated Scripts Not Executable on NixOS**: All generated scripts use `#!/usr/bin/env bash`, so running `./launch.sh` by hand and the sudo-executed network and single-GPU scripts work where `/bin/bash` doesn't exist
-- **SMB Shared Folders for Windows Guests** (thanks @ahmutkadim, #101): Press `m` on a shared folder to switch it to QEMU's built-in SMB server — the guest opens `\\10.0.2.4\qemu` with no driver install (Windows-profile VMs default to it); needs the `samba` package on the host and user-mode networking
-- **Fix Create/Edit Network Form Hiding How to Save** (thanks @sae-lco, #100): The form gains a `[ Save ] [ Cancel ]` button row (Enter activates), and its help text wraps and stays visible on narrow or short terminals instead of clipping off the `[s] Save` hint
-- **Document How to Swap Floppies/CDs During an Install** (thanks @Revali25, #99): The Boot Options screen and the README now explain QEMU's monitor tab (`View → compatmonitor0`, then `change floppy0 <img>`) for multi-disk installs
-- **Fix RPM Installing a Headless QEMU** (thanks @Revali25, #98): The RPM now depends on `qemu-system-x86` (not `-core`) so Fedora gets the display and audio modules; both packages declare the optional tools as weak dependencies, and the Change Display screen names the package to install when QEMU has no windowed backend
-- **QEMU Windows Titled After the VM** (thanks @jeffsauer, #96): Launch scripts pass `-name` with the VM directory name, so windows are titled `QEMU (<vm-dir>)` and window-manager rules can target each VM; existing VMs are patched on next launch
-- **Fix Haiku Installer Seeing No Disk** (thanks @jeffsauer, #93): The Haiku profile now attaches the disk via AHCI instead of virtio-blk, which Haiku's installer doesn't enumerate; existing Haiku VMs can switch `if=virtio` to `if=ide` in `launch.sh`
-- **Fix Single-GPU Start Script Failing to Unload the Driver** (thanks @ProgrammerManSudjo, #92; also #64, #75): `single-gpu-start.sh` now waits for the display server to exit, sweeps processes holding `/dev/dri`, `/dev/kfd` or `/dev/nvidia*` with escalating signals, and retries the module unload — instead of a fixed sleep and a single attempt. Failures print real diagnostics; regenerate scripts with `g` in Single GPU Setup
-- **Fix GPU Shown Under the Wrong Name** (thanks @ProgrammerManSudjo, #91): Device names now come from the host's `pci.ids` (what `lspci` prints) with a corrected built-in fallback, so an RTX 3060 is no longer labelled a 3060 Ti
-- **Overhaul Multi-GPU Passthrough VFIO Binding** (thanks @travbp, #25): Binds can no longer hang silently — every unbind is timeout-guarded, GPUs get a compositor-release step, the script refuses to take the GPU driving your desktop, IOMMU-group siblings are auto-included, and all diagnostics land in `passthrough.log` in the VM folder
+**v1.5.1** — bug fixes, hardening and performance (thanks to [@frankrukatlx102-wq](https://github.com/frankrukatlx102-wq) for the audit in #117)
+- **Fix Network Settings changes being discarded** (#119): `s` saves from any row, and Esc asks before throwing away unsaved changes
+- **Fix PCI/GPU passthrough "Permission denied" on `/dev/vfio/N`** (#116): the launch script now gives the launching user access to the bound devices — re-save the VM's PCI Passthrough selection to pick it up
+- **Fix the installer booting again after an install launch**: a Boot Options choice now applies to one launch only
+- **Data-safety fixes**: deleting a running VM is blocked, reset no longer loses the disk if it fails part-way, and import refuses block devices and attaches every disk
+- **Security hardening**: everything written into `launch.sh` and the root-run single-GPU scripts is escaped or allowlisted, privileged helper scripts no longer live in `/tmp`, and USB udev rules match vendor *and* product
+- **Crash fixes**: malformed `launch.sh` files, non-ASCII text in the editors and very narrow terminals no longer panic; `-m 16M` is no longer read as 16 GiB
+- **No more freezing**: creating a VM from an existing disk, importing, and launching run in the background behind a progress popup
+- **Faster startup and lighter screens**: discovery no longer spawns `qemu-img` per disk, and the GPU status panels stopped re-probing the host ten times a second
 
-**v1.4.0**
-- **Physical Disk Passthrough as Boot Device** (#80): Pass whole NVMe/SATA/USB disks straight through to guests — a new **Physical Disk** mode in the creation wizard (with a safety-filtered picker that excludes the host system disk, mounted disks, and LVM/swap members) and a **Passthrough Disks** management screen for existing VMs, with per-disk boot index; USB passthrough gains a boot-index option too. Also fixes a latent bug where Fedora's qcow2 OVMF firmware could be mistaken for the VM's disk — letting Reset VM delete it
-- **Virtual Network Manager** (#53): Create, edit, start/stop, and delete managed **NAT** or **Isolated** (host-only) networks from the new Networks screen (`n`), with configurable subnets and built-in DHCP — ideal for multi-VM labs. Host changes run only via inspectable generated `net-up.sh`/`net-down.sh` scripts with explicit sudo; managed networks appear in the per-VM bridge picker, and launching against a stopped network gives a clear error
-- **Homebrew Tap** (#77): `brew install mroboff/tap/vm-curator` — for atomic distros like Bluefin/Silverblue; the formula tracks releases automatically
-- **Fix Relative VM Library Paths** (#79): Entering a relative path (e.g. `VMs`) at setup made discovery cwd-dependent and broke launching entirely; paths are now anchored at home, and existing configs self-heal on load
+**v1.5.0** — highlights
+- **Virtual Disk Resize** (#94), **SMB shared folders for Windows guests** (#101), and a **per-VM launch log** (`<vm>/qemu.log`)
+- **NixOS support**: UEFI firmware detection without libvirt, working generated scripts, and a declarative single-GPU setup module
+- **Passthrough reliability**: overhauled multi-GPU VFIO binding (#25) and a far more robust single-GPU start script (#92)
 
-**v1.3.0**
-- **Configurable VM Window Size** (thanks @HenriqueCrj, #67): New Settings entry sets the initial display resolution for launched VMs (`WIDTHxHEIGHT`, e.g. `1440x900`) — applied at runtime via an environment variable on scripts using standard VGA, virtio-vga, virtio-vga-gl, or QXL video; existing scripts are patched automatically, and hand-customized video setups are left alone
-- **Fix Shared Folders with Spaces in Paths** (thanks @HenriqueCrj, #66): The managed `SHARED_FOLDERS_ARGS` section is now a properly quoted bash array, so host paths containing spaces or quotes no longer break the launch script
-- **Fix USB Passthrough Launch Handling** (#66): Launching from the TUI no longer passes USB QEMU flags as shell options `launch.sh` can't parse — the USB section saved in the script is the single source of truth
-- **Fix UEFI Boot Delays from Stale NVRAM Entries** (#66): Normal UEFI boots now pin the disk first (`-boot strict=on` + virtio `bootindex=0`), so guests that once registered PXE/HTTP boot entries stop waiting on network boot every start
-- **Keep Management Screens Open When Saving Fails** (#66): A failed save from the USB/PCI/Shared Folders unsaved-changes prompt no longer closes the screen and discards your selections
+Older releases and the full details of every change are in the changelog:
 
 [Full changelog](CHANGELOG.md)
 

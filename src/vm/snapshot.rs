@@ -30,6 +30,8 @@ struct QemuImgInfo {
     cluster_size: Option<u64>,
     #[serde(rename = "backing-filename")]
     backing_filename: Option<String>,
+    #[serde(rename = "backing-filename-format")]
+    backing_filename_format: Option<String>,
     #[serde(default)]
     snapshots: Vec<QemuSnapshot>,
 }
@@ -52,10 +54,7 @@ struct QemuSnapshot {
 }
 
 /// Convert a path to a string, returning an error if the path contains invalid UTF-8
-fn path_to_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("Path contains invalid UTF-8: {:?}", path))
-}
+use crate::commands::qemu_img::path_to_str;
 
 /// Validate and sanitize a snapshot name
 /// Returns the sanitized name or an error if the name is invalid
@@ -98,7 +97,7 @@ pub fn validate_snapshot_name(name: &str) -> Result<String> {
 pub fn list_snapshots(disk_path: &Path) -> Result<Vec<Snapshot>> {
     let disk_str = path_to_str(disk_path)?;
     let output = Command::new("qemu-img")
-        .args(["info", "--output=json", disk_str])
+        .args(["info", "-U", "--output=json", disk_str])
         .output()
         .context("Failed to run qemu-img info")?;
 
@@ -229,7 +228,7 @@ pub fn delete_snapshot(disk_path: &Path, name: &str) -> Result<()> {
 pub fn get_disk_info(disk_path: &Path) -> Result<DiskInfo> {
     let disk_str = path_to_str(disk_path)?;
     let output = Command::new("qemu-img")
-        .args(["info", "--output=json", disk_str])
+        .args(["info", "-U", "--output=json", disk_str])
         .output()
         .context("Failed to run qemu-img info")?;
 
@@ -251,6 +250,7 @@ pub fn get_disk_info(disk_path: &Path) -> Result<DiskInfo> {
             .unwrap_or_else(|| "unknown".to_string()),
         cluster_size: info.cluster_size.map(format_size),
         backing_file: info.backing_filename,
+        backing_format: info.backing_filename_format,
     })
 }
 
@@ -263,6 +263,9 @@ pub struct DiskInfo {
     pub disk_size: String,
     pub cluster_size: Option<String>,
     pub backing_file: Option<String>,
+    /// Format of the backing file, as reported by `qemu-img info`.
+    /// Required for `qemu-img create -F` when recreating the overlay.
+    pub backing_format: Option<String>,
 }
 
 #[cfg(test)]

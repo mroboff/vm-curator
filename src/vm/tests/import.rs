@@ -219,6 +219,10 @@ fn test_map_emulator_path() {
 fn test_convert_memory_to_kib() {
     assert_eq!(convert_memory_to_kib(2097152, "KiB"), 2097152);
     assert_eq!(convert_memory_to_kib(2048, "MiB"), 2048 * 1024);
+    // SI units: 2048 MB = 2_048_000_000 bytes. This used to come out 1000x
+    // too small (2048 MB -> 2000 KiB, i.e. a 1 MiB guest).
+    assert_eq!(convert_memory_to_kib(2048, "MB"), 2_000_000);
+    assert_eq!(convert_memory_to_kib(4, "GB"), 3_906_250);
     assert_eq!(convert_memory_to_kib(2, "GiB"), 2 * 1024 * 1024);
 }
 
@@ -288,6 +292,41 @@ fn test_parse_libvirt_xml_multiple_disks_skips_sourceless() {
 }
 
 #[test]
+fn test_parse_libvirt_xml_skips_cdrom_with_source() {
+    // A CD-ROM with an ISO source must not be imported as a writable VM disk.
+    // This used to make the ISO the primary disk (or copy it as a phantom disk).
+    let xml = r#"
+<domain type='kvm'>
+  <name>cdrom-test</name>
+  <memory unit='KiB'>1048576</memory>
+  <vcpu>2</vcpu>
+  <os>
+    <type arch='x86_64'>hvm</type>
+  </os>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='cdrom'>
+      <source file='/images/install.iso'/>
+      <target dev='sda' bus='sata'/>
+    </disk>
+    <disk type='file' device='disk'>
+      <source file='/images/system.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+  </devices>
+</domain>
+"#;
+
+    let vm = parse_libvirt_xml_str(xml, Path::new("/test.xml")).unwrap();
+    assert_eq!(vm.disk_paths, vec![PathBuf::from("/images/system.qcow2")]);
+    assert_eq!(vm.qemu_config.disk_interface, "virtio");
+    assert!(vm
+        .import_notes
+        .iter()
+        .any(|note| note.contains("Skipped cdrom device")));
+}
+
+#[test]
 fn test_parse_libvirt_xml_with_tpm() {
     let xml = r#"
 <domain type='kvm'>
@@ -311,6 +350,76 @@ fn test_parse_libvirt_xml_with_tpm() {
     assert!(vm.qemu_config.tpm);
     assert!(vm.qemu_config.uefi);
     assert_eq!(vm.qemu_config.memory_mb, 4096);
+}
+
+#[test]
+fn test_execute_import_refuses_when_no_disk_exists() -> Result<()> {
+    let library = tempfile::tempdir()?;
+    let vm = ImportableVm {
+        name: "No Disks".to_string(),
+        config_path: PathBuf::from("/nonexistent/no-disks.xml"),
+        source: ImportSource::Libvirt,
+        qemu_config: WizardQemuConfig::default(),
+        disk_paths: vec![PathBuf::from("/nonexistent/disk.qcow2")],
+        detected_os_profile: None,
+        import_notes: vec!["Disk 1 does not exist".to_string()],
+        disks_readable: vec![false],
+    };
+
+    let error = execute_import(
+        library.path(),
+        &vm,
+        "No Disks",
+        "no-disks",
+        ImportDiskAction::Copy,
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("No existing disk images"));
+    assert!(!library.path().join("no-disks").exists());
+    Ok(())
+}
+
+#[test]
+fn test_execute_import_attaches_extra_disks() -> Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let library = tempfile::tempdir()?;
+    let first = source_dir.path().join("system.img");
+    let second = source_dir.path().join("data.img");
+    std::fs::write(&first, b"system disk")?;
+    std::fs::write(&second, b"data disk")?;
+
+    let vm = ImportableVm {
+        name: "Two Disks".to_string(),
+        config_path: source_dir.path().join("two.conf"),
+        source: ImportSource::Libvirt,
+        qemu_config: WizardQemuConfig::default(),
+        disk_paths: vec![first, second],
+        detected_os_profile: None,
+        import_notes: Vec::new(),
+        disks_readable: vec![true, true],
+    };
+
+    let vm_dir = execute_import(
+        library.path(),
+        &vm,
+        "Two Disks",
+        "two-disks",
+        ImportDiskAction::Copy,
+    )?;
+    let launch_script = std::fs::read_to_string(vm_dir.join("launch.sh"))?;
+
+    assert!(launch_script.contains("EXTRA_DISKS_ARGS"));
+    assert!(launch_script.contains("two-disks-disk2.raw"));
+    assert!(launch_script.contains("index=1"));
+    assert!(launch_script.contains("\"${EXTRA_DISKS_ARGS[@]}\""));
+
+    let syntax = std::process::Command::new("bash")
+        .arg("-n")
+        .arg(vm_dir.join("launch.sh"))
+        .status()?;
+    assert!(syntax.success(), "generated launch.sh must parse");
+    Ok(())
 }
 
 #[test]
@@ -347,5 +456,59 @@ fn test_execute_import_preserves_raw_img_disk_format() -> Result<()> {
     let launch_script = std::fs::read_to_string(vm_dir.join("launch.sh"))?;
     assert!(launch_script.contains("DISK=\"$VM_DIR/imported-raw.raw\""));
     assert!(launch_script.contains("format=raw,if=ide,index=0,media=disk"));
+    Ok(())
+}
+
+#[test]
+fn test_extra_ide_disks_leave_cdrom_unit_free() {
+    // Install / --cdrom modes attach the ISO at IDE index=1; an extra IDE
+    // disk there makes QEMU refuse to start.
+    let disks = vec![
+        ("a-disk2.qcow2".to_string(), DiskImageFormat::Qcow2),
+        ("a-disk3.qcow2".to_string(), DiskImageFormat::Qcow2),
+        ("a-disk4.qcow2".to_string(), DiskImageFormat::Qcow2),
+    ];
+    let section = extra_disks_section(&disks, "ide");
+    assert!(!section.contains("if=ide,index=1,"));
+    assert!(section.contains("a-disk2.qcow2,format=qcow2,if=ide,index=2,"));
+    assert!(section.contains("a-disk3.qcow2,format=qcow2,if=ide,index=3,"));
+    // No IDE unit left: fall back to virtio instead of an unlaunchable script.
+    assert!(section.contains("a-disk4.qcow2,format=qcow2,if=virtio,index=3,"));
+
+    let section = extra_disks_section(&disks[..1], "virtio");
+    assert!(section.contains("if=virtio,index=1,"));
+}
+
+/// A libvirt config can name a block device or directory as a disk. Importing
+/// with "copy" would image the whole device; "move" would rename the node.
+#[test]
+fn test_execute_import_rejects_non_regular_disks() -> Result<()> {
+    let library = tempfile::tempdir()?;
+    let source_dir = tempfile::tempdir()?;
+    for not_a_file in [PathBuf::from("/dev/null"), source_dir.path().to_path_buf()] {
+        let vm = ImportableVm {
+            name: "Block".to_string(),
+            config_path: PathBuf::from("/nonexistent/block.xml"),
+            source: ImportSource::Libvirt,
+            qemu_config: WizardQemuConfig::default(),
+            disk_paths: vec![not_a_file.clone()],
+            detected_os_profile: None,
+            import_notes: Vec::new(),
+            disks_readable: vec![true],
+        };
+        let error = execute_import(
+            library.path(),
+            &vm,
+            "Block",
+            "block",
+            ImportDiskAction::Copy,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular disk image"),
+            "{not_a_file:?}: {error}"
+        );
+        assert!(!library.path().join("block").exists());
+    }
     Ok(())
 }

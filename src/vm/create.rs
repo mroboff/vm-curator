@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// Shell-escape a string for safe interpolation in bash scripts.
 /// This handles special characters that could cause command injection.
-fn shell_escape(s: &str) -> String {
+pub(crate) fn shell_escape(s: &str) -> String {
     // If the string contains only safe characters, return as-is
     if s.chars()
         .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')
@@ -21,6 +21,157 @@ fn shell_escape(s: &str) -> String {
     // In shell: replace ' with '\'' (end quote, escaped quote, start quote)
     let escaped = s.replace('\'', "'\\''");
     format!("'{}'", escaped)
+}
+
+/// Escape a string for use *inside* a double-quoted bash string: control
+/// characters (including newlines) are dropped and `\`, `"`, `$` and the
+/// backtick are backslash-escaped, so the text can neither end the quote nor
+/// trigger an expansion or command substitution.
+pub(crate) fn dq_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            c if c.is_control() => {}
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Make a string safe to put in a one-line `#` comment: a newline would end
+/// the comment and turn the rest of the text into commands.
+pub(crate) fn comment_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Escape a value for a QEMU option list (`-drive file=...`, `-fsdev
+/// path=...`): QEMU splits those on `,`, and a literal comma is written `,,`.
+/// Without this a path such as `/data/x,readonly=off` injects options.
+pub(crate) fn qemu_opt_escape(s: &str) -> String {
+    s.replace(',', ",,")
+}
+
+/// True when `s` is 1..=`max_len` characters, all ASCII alphanumerics or one
+/// of `extra`. Used to allowlist values that end up as QEMU option tokens.
+pub(crate) fn is_safe_token(s: &str, extra: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// A Linux interface name usable as a bridge: at most 15 characters and no
+/// `,`, so it cannot smuggle options such as `helper=/some/binary` into
+/// `-netdev bridge,br=...` (QEMU runs the helper).
+pub(crate) fn is_valid_bridge_name(s: &str) -> bool {
+    is_safe_token(s, "_.-", 15) && s != "." && s != ".."
+}
+
+/// An emulator is either a bare `qemu-system-<arch>` name or a path to one.
+pub(crate) fn is_valid_emulator(s: &str) -> bool {
+    let name = s.rsplit('/').next().unwrap_or(s);
+    name.strip_prefix("qemu-system-")
+        .is_some_and(|arch| is_safe_token(arch, "_-", 32))
+        && is_safe_token(s, "_-./", 255)
+}
+
+/// A VM folder (or a file inside it) must be a single, plain path component.
+/// `Path::join` with an absolute path or `..` escapes the library, and shell
+/// or QEMU metacharacters in the name would end up inside the launch script.
+pub fn validate_component_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 255
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        bail!(
+            "Invalid name {:?}: use letters, digits, '-', '_' and '.', \
+             and do not start with '-' or '.'",
+            name
+        )
+    }
+}
+
+/// Reduce a QEMU configuration to values that are safe to write into a
+/// launch script. Fields come from built-in profiles, the wizard, or an
+/// imported libvirt/quickemu file; the last is untrusted input. Anything
+/// outside the allowlist is replaced by the default (and logged) instead of
+/// being emitted. Shell escaping alone is not enough here: several of these
+/// are QEMU option lists, where an extra `,key=value` changes behaviour.
+pub(crate) fn sanitize_qemu_config(config: &WizardQemuConfig) -> WizardQemuConfig {
+    let defaults = WizardQemuConfig::default();
+    let mut c = config.clone();
+
+    fn warn(field: &str, value: &str) {
+        log::warn!("ignoring unsafe {field} value {value:?} when generating launch.sh");
+    }
+
+    if !is_valid_emulator(&c.emulator) {
+        warn("emulator", &c.emulator);
+        c.emulator = defaults.emulator.clone();
+    }
+    if c.machine
+        .as_deref()
+        .is_some_and(|m| !is_safe_token(m, "_.,=+-", 64))
+    {
+        warn("machine", c.machine.as_deref().unwrap_or(""));
+        c.machine = defaults.machine.clone();
+    }
+    if c.cpu_model
+        .as_deref()
+        .is_some_and(|m| !is_safe_token(m, "_.,=+-", 256))
+    {
+        warn("cpu_model", c.cpu_model.as_deref().unwrap_or(""));
+        c.cpu_model = defaults.cpu_model.clone();
+    }
+    if !is_safe_token(&c.vga, "_-", 32) {
+        warn("vga", &c.vga);
+        c.vga = defaults.vga.clone();
+    }
+    if !is_safe_token(&c.display, "_-,=", 64) {
+        warn("display", &c.display);
+        c.display = defaults.display.clone();
+    }
+    if !is_safe_token(&c.disk_interface, "_-", 32) {
+        warn("disk_interface", &c.disk_interface);
+        c.disk_interface = defaults.disk_interface.clone();
+    }
+    if !is_safe_token(&c.network_model, "_-", 32) {
+        warn("network_model", &c.network_model);
+        c.network_model = defaults.network_model.clone();
+    }
+    if !is_safe_token(&c.network_backend, "_-", 32) {
+        warn("network_backend", &c.network_backend);
+        c.network_backend = defaults.network_backend.clone();
+    }
+    c.audio.retain(|a| {
+        let ok = is_safe_token(a, "_-", 32);
+        if !ok {
+            warn("audio", a);
+        }
+        ok
+    });
+    if c.bridge_name
+        .as_deref()
+        .is_some_and(|b| !is_valid_bridge_name(b))
+    {
+        warn("bridge_name", c.bridge_name.as_deref().unwrap_or(""));
+        c.bridge_name = None;
+    }
+    c
 }
 
 use crate::commands::qemu_img;
@@ -670,6 +821,7 @@ pub fn write_vm_metadata(
 
 /// Create the VM directory
 pub fn create_vm_directory(library_path: &Path, folder_name: &str) -> Result<PathBuf> {
+    validate_component_name(folder_name)?;
     let vm_dir = library_path.join(folder_name);
 
     if vm_dir.exists() {
@@ -870,7 +1022,7 @@ if [[ -f "$OVMF_VARS" && ! -w "$OVMF_VARS" ]]; then
 fi
 
 "#,
-        template = firmware.vars_template,
+        template = dq_escape(&firmware.vars_template),
         ext = vars_ext
     )
 }
@@ -963,6 +1115,8 @@ pub fn generate_launch_script_with_os<'a>(
 ) -> String {
     let disk: DiskTarget<'a> = disk.into();
     let mut script = String::new();
+    // Last line of defence: nothing outside the allowlist reaches the script.
+    let config = &sanitize_qemu_config(config);
 
     let is_windows = is_windows_10_or_11(os_profile);
     let is_intel_macos_vm = is_intel_macos(os_profile, &config.emulator);
@@ -972,7 +1126,7 @@ pub fn generate_launch_script_with_os<'a>(
     // Shebang and header
     // `env bash`: NixOS has no /bin/bash, and bash is on PATH everywhere else.
     script.push_str("#!/usr/bin/env bash\n\n");
-    script.push_str(&format!("# {} VM Launch Script\n", vm_name));
+    script.push_str(&format!("# {} VM Launch Script\n", comment_safe(vm_name)));
     script.push_str(&format!(
         "# {} CPUs, {}MB RAM, {} graphics, {} disk interface\n",
         config.cpu_cores, config.memory_mb, config.vga, config.disk_interface
@@ -997,7 +1151,7 @@ pub fn generate_launch_script_with_os<'a>(
     script.push_str("VM_NAME=\"$(basename \"$VM_DIR\")\"\n");
     match disk {
         DiskTarget::VmFile(disk_filename) => {
-            script.push_str(&format!("DISK=\"$VM_DIR/{}\"\n", disk_filename));
+            script.push_str(&format!("DISK=\"$VM_DIR/{}\"\n", dq_escape(disk_filename)));
         }
         DiskTarget::PhysicalDevice(device_path) => {
             script.push_str(
@@ -1048,7 +1202,7 @@ pub fn generate_launch_script_with_os<'a>(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| bios_path.display().to_string());
-        script.push_str(&format!("ROM=\"$VM_DIR/{}\"\n", filename));
+        script.push_str(&format!("ROM=\"$VM_DIR/{}\"\n", dq_escape(&filename)));
     }
 
     script.push('\n');
@@ -1229,7 +1383,10 @@ fi
     script.push_str("        exit 0\n");
     script.push_str("        ;;\n");
     script.push_str("    \"\")\n");
-    script.push_str(&format!("        echo \"Booting {}...\"\n", vm_name));
+    script.push_str(&format!(
+        "        echo \"Booting {}...\"\n",
+        dq_escape(vm_name)
+    ));
 
     if needs_tpm {
         script.push_str("        start_tpm\n");
@@ -1378,7 +1535,8 @@ fn build_qemu_command_with_os_impl<'a>(
         // OVMF_CODE is read-only
         args.push(format!(
             "-drive if=pflash,format={},readonly=on,file={}",
-            firmware.format, firmware.code
+            firmware.format,
+            shell_escape(&qemu_opt_escape(&firmware.code))
         ));
         // OVMF_VARS is writable (uses variable set up in script)
         args.push(format!(
@@ -1640,7 +1798,11 @@ fn build_qemu_command_with_os_impl<'a>(
                 args.push(format!("-device {},netdev=net0{}", net_device, mac_suffix));
             }
             "bridge" => {
-                let br = config.bridge_name.as_deref().unwrap_or("qemubr0");
+                let br = config
+                    .bridge_name
+                    .as_deref()
+                    .filter(|b| is_valid_bridge_name(b))
+                    .unwrap_or("qemubr0");
                 args.push(format!("-netdev bridge,id=net0,br={}", shell_escape(br)));
                 args.push(format!("-device {},netdev=net0{}", net_device, mac_suffix));
             }
@@ -1896,7 +2058,11 @@ fn generate_network_args(
 
     let net_device = match model {
         "virtio" => "virtio-net-pci".to_string(),
-        other => shell_escape(other),
+        other if is_safe_token(other, "_-", 32) => other.to_string(),
+        other => {
+            log::warn!("ignoring unsafe network model {other:?}; using e1000");
+            "e1000".to_string()
+        }
     };
 
     let mac_suffix = mac_address
@@ -1918,7 +2084,9 @@ fn generate_network_args(
             ));
         }
         "bridge" => {
-            let br = bridge_name.unwrap_or("qemubr0");
+            let br = bridge_name
+                .filter(|b| is_valid_bridge_name(b))
+                .unwrap_or("qemubr0");
             args.push(format!(
                 "        -netdev bridge,id=net0,br={} \\",
                 shell_escape(br)

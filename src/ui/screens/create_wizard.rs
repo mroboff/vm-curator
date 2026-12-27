@@ -1708,12 +1708,8 @@ fn render_existing_disk_mode(app: &App, frame: &mut Frame, area: Rect) {
     let browse_text = if let Some(ref path) = state.existing_disk_path {
         let path_str = path.display().to_string();
         // Truncate path if too long
-        let max_len = browse_inner.width as usize - 2;
-        let display = if path_str.len() > max_len {
-            format!("...{}", &path_str[path_str.len() - max_len + 3..])
-        } else {
-            path_str
-        };
+        let display =
+            truncate_path_start(&path_str, (browse_inner.width as usize).saturating_sub(2));
         Paragraph::new(display).style(Style::default().fg(Color::Green))
     } else {
         let prefix = if browse_focused { "> " } else { "  " };
@@ -3659,75 +3655,108 @@ fn handle_step_confirm(app: &mut App, key: KeyEvent) -> Result<()> {
             let state = app.wizard_state.as_ref().unwrap().clone();
             let vm_name = state.vm_name.clone();
 
-            match create_vm_with_disk_format(&library_path, &state, app.create_wizard_disk_format) {
-                Ok(created) => {
-                    // Cancel wizard first (closes screens)
-                    app.cancel_wizard();
-
-                    // Refresh VM list to include the new VM
-                    match app.refresh_vms() {
-                        Ok(()) => {
-                            app.set_status(format!("VM created: {}", vm_name));
-                        }
-                        Err(e) => {
-                            app.set_status(format!("VM created but refresh failed: {}", e));
-                        }
-                    }
-
-                    // If auto_launch is enabled, find and launch the new VM
-                    if auto_launch {
-                        // Find the newly created VM and select it
-                        if let Some(idx) = app
-                            .vms
-                            .iter()
-                            .position(|vm| vm.launch_script == created.launch_script)
-                        {
-                            // Find in visual order
-                            if let Some(visual_idx) =
-                                app.visual_order.iter().position(|&filtered_idx| {
-                                    app.filtered_indices.get(filtered_idx) == Some(&idx)
-                                })
-                            {
-                                app.selected_vm = visual_idx;
-
-                                // Set boot mode to install
-                                app.boot_mode = crate::vm::BootMode::Install;
-
-                                // Launch the VM
-                                match launch_created_vm(app) {
-                                    Ok(()) => {
-                                        app.set_status(format!("Launched: {}", vm_name));
-                                    }
-                                    Err(e) => {
-                                        app.set_status(format!(
-                                            "VM created but launch failed: {}",
-                                            e
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    if let Some(ref mut state) = app.wizard_state {
-                        state.error_message = Some(format!("Failed to create VM: {}", e));
-                    }
-                }
-            }
+            // Creating can copy or move a multi-gigabyte disk image, so it
+            // runs on a worker thread; the result comes back through the
+            // background channel and is handled by `finish_create`.
+            let disk_format = app.create_wizard_disk_format;
+            let tx = app.background_tx.clone();
+            app.begin_background(format!("Creating {}...", vm_name));
+            std::thread::spawn(move || {
+                let result = create_vm_with_disk_format(&library_path, &state, disk_format)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(crate::app::BackgroundResult::VmCreated {
+                    vm_name,
+                    auto_launch,
+                    result,
+                });
+            });
         }
         _ => {}
     }
     Ok(())
 }
 
+/// Finish a VM creation started by the confirm step, on the UI thread.
+pub(crate) fn finish_create(
+    app: &mut App,
+    vm_name: &str,
+    auto_launch: bool,
+    result: std::result::Result<crate::vm::create::CreatedVm, String>,
+) {
+    match result {
+        Ok(created) => {
+            // Cancel wizard first (closes screens)
+            app.cancel_wizard();
+
+            // Refresh VM list to include the new VM
+            match app.refresh_vms() {
+                Ok(()) => {
+                    app.set_status(format!("VM created: {}", vm_name));
+                }
+                Err(e) => {
+                    app.set_status(format!("VM created but refresh failed: {}", e));
+                }
+            }
+
+            // If auto_launch is enabled, find and launch the new VM
+            if auto_launch {
+                // Find the newly created VM and select it
+                if let Some(idx) = app
+                    .vms
+                    .iter()
+                    .position(|vm| vm.launch_script == created.launch_script)
+                {
+                    // Find in visual order
+                    if let Some(visual_idx) = app.visual_order.iter().position(|&filtered_idx| {
+                        app.filtered_indices.get(filtered_idx) == Some(&idx)
+                    }) {
+                        app.selected_vm = visual_idx;
+
+                        // Set boot mode to install
+                        app.boot_mode = crate::vm::BootMode::Install;
+
+                        // Launch the VM
+                        match launch_created_vm(app) {
+                            Ok(()) => {
+                                app.set_status(format!("Launched: {}", vm_name));
+                            }
+                            Err(e) => {
+                                app.set_status(format!("VM created but launch failed: {}", e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if let Some(ref mut state) = app.wizard_state {
+                state.error_message = Some(format!("Failed to create VM: {}", e));
+            }
+        }
+    }
+}
+
 /// Launch a newly created VM
 fn launch_created_vm(app: &mut App) -> Result<()> {
+    let options = app.take_launch_options();
     if let Some(vm) = app.selected_vm() {
-        let options = app.get_launch_options();
         crate::vm::launch_vm_sync(vm, &options)?;
     }
     Ok(())
+}
+
+/// Shorten a path to at most `max_len` characters by dropping its start
+/// ("...tail/of/path"). Counts characters and tolerates any width: the old
+/// inline version underflowed on a narrow terminal and sliced at byte
+/// offsets, panicking on non-ASCII paths.
+fn truncate_path_start(path: &str, max_len: usize) -> String {
+    let len = path.chars().count();
+    if len <= max_len {
+        return path.to_string();
+    }
+    let keep = max_len.saturating_sub(3);
+    let tail: String = path.chars().skip(len - keep).collect();
+    format!("...{tail}")
 }
 
 /// Open a URL in the default browser

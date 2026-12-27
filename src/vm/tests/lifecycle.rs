@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn test_resolve_backing_path_relative_to_overlay() {
+    let disk = Path::new("/vms/test/disk.qcow2");
+    assert_eq!(
+        resolve_backing_path(disk, "base.qcow2"),
+        PathBuf::from("/vms/test/base.qcow2")
+    );
+    assert_eq!(
+        resolve_backing_path(disk, "/images/base.qcow2"),
+        PathBuf::from("/images/base.qcow2")
+    );
+}
+
+#[test]
+fn test_reset_temp_path_stays_in_disk_directory() {
+    let disk = Path::new("/vms/test/disk.qcow2");
+    let temp = reset_temp_path(disk).unwrap();
+    assert_eq!(temp.parent(), disk.parent());
+    assert_ne!(temp, disk);
+    assert!(temp
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .ends_with(".qcow2"));
+}
+
+#[test]
 fn test_replace_display_for_dbus_strips_spice_agent_channel() {
     use crate::vm::create::SPICE_AGENT_ARGS;
 
@@ -1503,4 +1529,52 @@ fn test_ensure_name_in_script_writes_file() {
         std::fs::read_to_string(dir.path().join("launch.sh")).unwrap(),
         after
     );
+}
+
+// ---------------------------------------------------------------------------
+// Injection hardening
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_is_safe_device_path() {
+    for ok in [
+        "/dev/sdb",
+        "/dev/nvme0n1",
+        "/dev/disk/by-id/ata-Samsung_SSD_870_EVO_1TB_S5Y1NX0R123456A",
+        "/dev/disk/by-id/usb-Generic_Flash_Disk_1234-0:0",
+        "/dev/disk/by-id/nvme-eui.0025385b11b2f1a2",
+        "/dev/mapper/vg0-lv_data",
+    ] {
+        assert!(is_safe_device_path(ok), "{ok}");
+    }
+    for bad in [
+        "/dev/",
+        "/etc/passwd",
+        "/dev/../etc/passwd",
+        "/dev/sdb,readonly=off",
+        "/dev/sdb$(id)",
+        "/dev/sdb`id`",
+        "/dev/sd b",
+        "/dev/sdb\"; id; \"",
+        "/dev/sdb'",
+    ] {
+        assert!(!is_safe_device_path(bad), "{bad}");
+    }
+}
+
+/// A comma in a shared directory name used to split the -fsdev option list.
+#[test]
+fn test_shared_folder_path_commas_are_escaped_and_round_trip() {
+    let folders = vec![SharedFolder::nine_p(
+        "/data/x,security_model=none",
+        "host_x",
+    )];
+    let section = generate_shared_folders_section(&folders, "virtio-9p-pci", None);
+    assert!(
+        section.contains("path=/data/x,,security_model=none,security_model=mapped-xattr"),
+        "{section}"
+    );
+    let parsed = parse_shared_folders_section(&section);
+    assert_eq!(parsed.len(), 1, "{section}");
+    assert_eq!(parsed[0].mount_tag, "host_x");
 }

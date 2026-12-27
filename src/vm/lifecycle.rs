@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::discovery::DiscoveredVm;
 use super::qemu_config::BootMode;
@@ -20,13 +20,11 @@ pub struct LaunchResult {
     pub error: Option<String>,
     /// VM display name for status messages
     pub vm_name: String,
+    /// PID of the QEMU process when `success` is true.
+    pub pid: Option<u32>,
 }
 
-/// Convert a path to a string, returning an error if the path contains invalid UTF-8
-fn path_to_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("Path contains invalid UTF-8: {:?}", path))
-}
+use crate::commands::qemu_img::path_to_str;
 
 /// Launch options for starting a VM
 #[derive(Debug, Clone, Default)]
@@ -189,7 +187,10 @@ fn open_qemu_log(vm_path: &Path, invocation: &LaunchInvocation) -> std::io::Resu
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "vm".to_string());
-            let fallback = std::env::temp_dir().join(format!("vm-curator-{name}.log"));
+            // Prefer the private per-user directory over world-writable /tmp.
+            let fallback_dir =
+                crate::fs::private_work_dir().unwrap_or_else(|_| std::env::temp_dir());
+            let fallback = fallback_dir.join(format!("vm-curator-{name}.log"));
             let file = rotate_and_create(&fallback, &fallback.with_extension("log.old"))?;
             (file, fallback)
         }
@@ -360,6 +361,7 @@ pub fn launch_vm_with_error_check(vm: &DiscoveredVm, options: &LaunchOptions) ->
             success: false,
             error: Some(error),
             vm_name,
+            pid: None,
         };
     }
 
@@ -380,6 +382,7 @@ pub fn launch_vm_with_error_check(vm: &DiscoveredVm, options: &LaunchOptions) ->
                 success: false,
                 error: Some(error),
                 vm_name,
+                pid: None,
             };
         }
     };
@@ -401,6 +404,7 @@ pub fn launch_vm_with_error_check(vm: &DiscoveredVm, options: &LaunchOptions) ->
                 success: false,
                 error: Some(format!("Failed to open launch log: {e}")),
                 vm_name,
+                pid: None,
             };
         }
     };
@@ -417,6 +421,7 @@ pub fn launch_vm_with_error_check(vm: &DiscoveredVm, options: &LaunchOptions) ->
                 success: false,
                 error: Some(format!("Failed to start VM process: {}", e)),
                 vm_name,
+                pid: None,
             };
         }
     };
@@ -470,6 +475,7 @@ pub fn launch_vm_with_error_check(vm: &DiscoveredVm, options: &LaunchOptions) ->
                 success: false,
                 error: Some(format!("{error_msg}{log_hint}")),
                 vm_name,
+                pid: None,
             };
         }
         Ok(None) => {
@@ -480,6 +486,7 @@ pub fn launch_vm_with_error_check(vm: &DiscoveredVm, options: &LaunchOptions) ->
                 success: false,
                 error: Some(format!("Failed to check VM status: {}", e)),
                 vm_name,
+                pid: None,
             };
         }
     }
@@ -488,6 +495,7 @@ pub fn launch_vm_with_error_check(vm: &DiscoveredVm, options: &LaunchOptions) ->
         success: true,
         error: None,
         vm_name,
+        pid: Some(child.id()),
     }
 }
 
@@ -606,6 +614,36 @@ fn replace_display_for_dbus(content: &str, replacement: &str) -> String {
     s
 }
 
+/// Resolve a qcow2 backing filename the way QEMU does: relative paths are
+/// relative to the overlay's directory, not to the process working directory.
+fn resolve_backing_path(disk_path: &Path, backing: &str) -> PathBuf {
+    let backing = Path::new(backing);
+    if backing.is_absolute() {
+        backing.to_path_buf()
+    } else {
+        disk_path
+            .parent()
+            .map(|parent| parent.join(backing))
+            .unwrap_or_else(|| backing.to_path_buf())
+    }
+}
+
+/// A hidden temporary overlay in the same directory, so the final rename is atomic.
+fn reset_temp_path(disk_path: &Path) -> Result<PathBuf> {
+    let name = disk_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Disk path has no usable file name")?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Ok(disk_path.with_file_name(format!(
+        ".{name}.reset-{}-{nanos}.qcow2",
+        std::process::id()
+    )))
+}
+
 /// Reset a VM by recreating its disk from a backing file or template
 pub fn reset_vm(vm: &DiscoveredVm) -> Result<()> {
     // Find the primary disk
@@ -628,27 +666,50 @@ pub fn reset_vm(vm: &DiscoveredVm) -> Result<()> {
     let info = super::snapshot::get_disk_info(disk_path).context("Failed to get disk info")?;
 
     if let Some(backing) = &info.backing_file {
-        // Recreate from backing file
-        let backing_path = Path::new(backing);
+        // Recreate from backing file. Build the replacement next to the old
+        // disk, then rename over it only after qemu-img succeeds. Deleting the
+        // old disk first would destroy the VM if create fails (wrong -F,
+        // permissions, no space, etc.).
+        let backing_path = resolve_backing_path(disk_path, backing);
         if !backing_path.exists() {
-            bail!("Backing file not found: {}", backing);
+            bail!("Backing file not found: {}", backing_path.display());
         }
 
-        // Remove old disk
-        std::fs::remove_file(disk_path).context("Failed to remove old disk")?;
+        let temp_path = reset_temp_path(disk_path)?;
+        // Keep a relative backing reference relative: qemu-img resolves it
+        // against the new overlay's directory (the same one), and writing
+        // the absolute path would stop the VM folder from being relocatable.
+        let backing_str = if Path::new(backing).is_absolute() {
+            path_to_str(&backing_path)?
+        } else {
+            backing.as_str()
+        };
+        let temp_str = path_to_str(&temp_path)?;
+        let backing_format = info.backing_format.as_deref().unwrap_or("qcow2");
 
-        // Create new disk with backing file
-        let disk_str = path_to_str(disk_path)?;
         let output = Command::new("qemu-img")
             .args([
-                "create", "-f", "qcow2", "-F", "qcow2", "-b", backing, disk_str,
+                "create",
+                "-f",
+                "qcow2",
+                "-F",
+                backing_format,
+                "-b",
+                backing_str,
+                temp_str,
             ])
             .output()
-            .context("Failed to create disk from backing file")?;
+            .context("Failed to run qemu-img create for reset")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = std::fs::remove_file(&temp_path);
             bail!("Failed to recreate disk: {}", stderr);
+        }
+
+        if let Err(error) = std::fs::rename(&temp_path, disk_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error).context("Failed to install the recreated disk");
         }
     } else {
         // Look for a template or fresh install snapshot
@@ -1087,12 +1148,31 @@ pub fn save_disk_passthrough(vm: &DiscoveredVm, disks: &[DiskPassthrough]) -> Re
     let script_path = &vm.launch_script;
     let content = std::fs::read_to_string(script_path).context("Failed to read launch.sh")?;
 
+    // The paths are expanded unquoted inside a double-quoted bash string, so
+    // only plain device paths are accepted (udev never puts spaces or shell
+    // metacharacters in /dev names).
+    if let Some(bad) = disks.iter().find(|d| !is_safe_device_path(&d.path)) {
+        anyhow::bail!("Refusing unsafe disk path {:?}", bad.path);
+    }
+
     let content = remove_disk_passthrough_section(&content);
     let section = generate_disk_passthrough_section(disks);
     let new_content = insert_args_section(&content, &section, "$DISK_PASSTHROUGH_ARGS");
 
     std::fs::write(script_path, new_content).context("Failed to write launch.sh")?;
     Ok(())
+}
+
+/// A block-device path that is safe to write into launch.sh: under `/dev/`,
+/// no `..`, and only the characters udev uses in device and by-id names.
+pub(crate) fn is_safe_device_path(path: &str) -> bool {
+    path.strip_prefix("/dev/")
+        .is_some_and(|rest| !rest.is_empty())
+        && !path.split('/').any(|part| part == "..")
+        && path.len() <= 255
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_.:+@=-".contains(c))
 }
 
 /// Load physical disk passthrough configuration from the VM's launch.sh
@@ -1421,6 +1501,27 @@ pub fn save_shared_folders(vm: &DiscoveredVm, folders: &[SharedFolder]) -> Resul
     let script_path = &vm.launch_script;
     let content = std::fs::read_to_string(script_path).context("Failed to read launch.sh")?;
 
+    for folder in folders {
+        if !std::path::Path::new(&folder.host_path).is_absolute()
+            || folder.host_path.chars().any(char::is_control)
+        {
+            anyhow::bail!(
+                "Shared folder path must be absolute and free of control characters: {:?}",
+                folder.host_path
+            );
+        }
+        if folder.mode == ShareMode::NineP
+            && !(folder.mount_tag.chars().count() <= 31
+                && !folder.mount_tag.is_empty()
+                && folder
+                    .mount_tag
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        {
+            anyhow::bail!("Invalid 9p mount tag {:?}", folder.mount_tag);
+        }
+    }
+
     // Remove existing shared folders section if present
     let content = remove_shared_folders_section(&content);
 
@@ -1536,9 +1637,13 @@ fn generate_shared_folders_section(
         }
 
         let id = format!("fsdev{}", i);
+        // QEMU splits -fsdev on commas; a literal comma is written `,,`.
+        // Unescaped, a directory named `x,security_model=none` would change
+        // how the share is exported.
         let fsdev_arg = format!(
             "local,id={},path={},security_model=mapped-xattr",
-            id, folder.host_path
+            id,
+            crate::vm::create::qemu_opt_escape(&folder.host_path)
         );
         let device_arg = format!(
             "{},fsdev={},mount_tag={}",
@@ -1870,7 +1975,8 @@ fn extract_path_value(s: &str) -> Option<String> {
             .or_else(|| rest.find(",readonly="))
             .or_else(|| rest.find([',', '"']))
             .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+        // `,,` is QEMU's escape for a literal comma in the path.
+        Some(rest[..end].replace(",,", ","))
     }
 }
 
@@ -1890,6 +1996,55 @@ fn extract_simple_value(s: &str, prefix: &str) -> Option<String> {
 // PCI Passthrough section markers
 const PCI_MARKER_START: &str = "# >>> PCI Passthrough (managed by vm-curator) >>>";
 const PCI_MARKER_END: &str = "# <<< PCI Passthrough <<<";
+
+/// Bash helpers shared by both generated PCI passthrough sections (issue #116).
+///
+/// Binding a device to `vfio-pci` is done as root, but QEMU then runs as the
+/// invoking user, and two things stop it from using the device:
+///
+/// * `/dev/vfio/<iommu group>` is created `root:root 0600`, so QEMU fails with
+///   "Could not open '/dev/vfio/N': Permission denied";
+/// * VFIO pins all guest RAM, which the kernel charges against
+///   `RLIMIT_MEMLOCK` (8 MiB by default) for a process without
+///   `CAP_IPC_LOCK`, giving "VFIO_MAP_DMA failed: Cannot allocate memory".
+///
+/// `_vfio_access_cmds` prints commands for the elevated shell that hand the
+/// group nodes to this user and lift the memlock limit of the launch shell
+/// (QEMU inherits it). The group node disappears when the device is unbound,
+/// so the grant does not outlive the VM. `_vfio_access_ok` reports whether
+/// any of that is needed, so a host that already grants access (udev rule
+/// plus limits.conf, or running as root) gets no extra auth prompt.
+pub(crate) const VFIO_ACCESS_HELPERS: &str = r#"_vfio_groups() {
+    local dev group seen=" "
+    for dev in "${PCI_DEVICES[@]}"; do
+        group=$(basename "$(readlink "/sys/bus/pci/devices/$dev/iommu_group" 2>/dev/null)" 2>/dev/null)
+        [[ -z "$group" || "$seen" == *" $group "* ]] && continue
+        seen+="$group "
+        echo "$group"
+    done
+}
+_vfio_access_ok() {
+    [[ $EUID -eq 0 ]] && return 0
+    local group
+    for group in $(_vfio_groups); do
+        [[ -r "/dev/vfio/$group" && -w "/dev/vfio/$group" ]] || return 1
+    done
+    [[ "$(ulimit -l)" == "unlimited" ]]
+}
+_vfio_access_cmds() {
+    [[ $EUID -eq 0 ]] && return 0
+    local group node cmds=""
+    for group in $(_vfio_groups); do
+        node="/dev/vfio/$group"
+        cmds+="i=0; while [ ! -e '$node' ] && [ \$i -lt 50 ]; do sleep 0.1; i=\$((i+1)); done; "
+        cmds+="chown '$(id -u)' '$node' || echo 'Warning: could not give this user access to $node'; "
+    done
+    if [[ "$(ulimit -l)" != "unlimited" ]]; then
+        cmds+="prlimit --pid $$ --memlock=unlimited:unlimited || echo 'Warning: could not raise the locked-memory limit (VFIO may fail to map guest RAM)'; "
+    fi
+    printf '%s' "$cmds"
+}
+"#;
 
 /// Load PCI passthrough configuration from the VM's launch.sh
 /// Returns a vector of individual QEMU args (e.g., ["-device", "vfio-pci,host=..."])
@@ -1950,6 +2105,13 @@ pub fn save_pci_passthrough(
     vm: &DiscoveredVm,
     devices: &[crate::hardware::PciDevice],
 ) -> Result<()> {
+    if let Some(bad) = devices
+        .iter()
+        .find(|d| !crate::hardware::is_valid_pci_address(&d.address))
+    {
+        anyhow::bail!("Refusing malformed PCI address {:?}", bad.address);
+    }
+
     let content =
         std::fs::read_to_string(&vm.launch_script).context("Failed to read launch script")?;
 
@@ -2001,13 +2163,17 @@ pub fn save_pci_passthrough(
     section.push_str(")\n");
     section.push_str("declare -A PCI_ORIG_DRIVERS\n\n");
 
-    section.push_str(r#"_pci_elevated() {
+    section.push_str(
+        r#"_pci_elevated() {
     if [[ $EUID -eq 0 ]]; then sh -c "$1"
     elif command -v pkexec >/dev/null 2>&1; then pkexec sh -c "$1"
     elif command -v sudo >/dev/null 2>&1; then sudo sh -c "$1"
     else echo "Error: root required to bind PCI devices"; return 1; fi
 }
-bind_vfio() {
+"#,
+    );
+    section.push_str(VFIO_ACCESS_HELPERS);
+    section.push_str(r#"bind_vfio() {
     local bind_cmds=""
     for dev in "${PCI_DEVICES[@]}"; do
         local dev_path="/sys/bus/pci/devices/$dev"
@@ -2022,7 +2188,10 @@ bind_vfio() {
         bind_cmds+="echo 'vfio-pci' > '$dev_path/driver_override'; "
         bind_cmds+="echo '$dev' > /sys/bus/pci/drivers_probe; "
     done
-    [[ -n "$bind_cmds" ]] && { echo "Binding PCI devices to vfio-pci..."; _pci_elevated "$bind_cmds" || return 1; }
+    # Also let this (non-root) user open the bound devices — issue #116.
+    local access_cmds=""
+    if [[ -n "$bind_cmds" ]] || ! _vfio_access_ok; then access_cmds=$(_vfio_access_cmds); fi
+    [[ -n "$bind_cmds$access_cmds" ]] && { echo "Binding PCI devices to vfio-pci..."; _pci_elevated "$bind_cmds$access_cmds" || return 1; }
     sleep 0.5
 }
 restore_pci() {

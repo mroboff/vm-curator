@@ -325,8 +325,9 @@ fn handle_main_menu_click(app: &mut App, click_x: u16, click_y: u16) -> Result<(
             && click_y >= list_inner_y
             && click_y < list_inner_y + list_inner_height
         {
-            // Calculate which row was clicked
-            let clicked_row = (click_y - list_inner_y) as usize;
+            // Calculate which row was clicked. The list may be scrolled, so add
+            // the offset the widget recorded during its last render.
+            let clicked_row = app.vm_list_offset.get() + (click_y - list_inner_y) as usize;
 
             // Map clicked row to visual_order index (accounting for header rows)
             if let Some(visual_idx) = widgets::click_row_to_visual_index(
@@ -339,6 +340,9 @@ fn handle_main_menu_click(app: &mut App, click_x: u16, click_y: u16) -> Result<(
             ) {
                 // If clicking on already-selected VM, show launch confirmation
                 if visual_idx == app.selected_vm && app.selected_vm().is_some() {
+                    // A plain launch: drop any boot mode left over from a
+                    // cancelled Boot Options launch.
+                    app.boot_mode = BootMode::Normal;
                     app.push_screen(Screen::Confirm(ConfirmAction::LaunchVm));
                 } else {
                     // Otherwise, just select the VM
@@ -438,19 +442,19 @@ fn execute_confirm_action(app: &mut App, action: ConfirmAction) -> Result<()> {
                 if app.running_vms.contains_key(&vm.id) {
                     app.set_status(format!("{} is already running", vm.display_name()));
                 } else {
-                    let options = app.get_launch_options();
-                    let result = launch_vm_with_error_check(&vm, &options);
-
-                    if result.success {
-                        app.set_status(format!("Launched: {}", result.vm_name));
-                    } else {
-                        // Show error in the error dialog for better visibility
-                        let error_msg = result.error.unwrap_or_else(|| "Unknown error".to_string());
-                        app.show_error(format!(
-                            "Failed to launch {}\n\n{}",
-                            result.vm_name, error_msg
-                        ));
-                    }
+                    // The launcher waits ~0.8 s to see whether QEMU dies at
+                    // once; do that off the UI thread. The result is handled
+                    // in `App::check_background_results`.
+                    let options = app.take_launch_options();
+                    let tx = app.background_tx.clone();
+                    app.begin_background(format!("Launching {}...", vm.display_name()));
+                    thread::spawn(move || {
+                        let result = launch_vm_with_error_check(&vm, &options);
+                        let _ = tx.send(BackgroundResult::VmLaunched {
+                            vm_id: vm.id.clone(),
+                            result,
+                        });
+                    });
                 }
             }
         }
@@ -469,7 +473,9 @@ fn execute_confirm_action(app: &mut App, action: ConfirmAction) -> Result<()> {
         }
         ConfirmAction::DeleteVm => {
             if let Some(vm) = app.selected_vm().cloned() {
-                if let Err(e) = crate::vm::lifecycle::delete_vm(&vm, false) {
+                if app.running_vms.contains_key(&vm.id) {
+                    app.set_status("Cannot delete a running VM. Shut it down first.");
+                } else if let Err(e) = crate::vm::lifecycle::delete_vm(&vm, false) {
                     app.set_status(format!("Error: {}", e));
                 } else {
                     app.set_status(format!("Deleted: {}", vm.display_name()));
@@ -585,6 +591,49 @@ fn execute_confirm_action(app: &mut App, action: ConfirmAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Progress popup for a background operation (see `App::begin_background`).
+/// Drawn over whatever screen started it, with a spinner so it is obvious
+/// the application has not hung during a long disk copy.
+fn render_busy_overlay(app: &App, frame: &mut Frame) {
+    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+    let Some((message, started)) = app.loading_message.as_ref() else {
+        return;
+    };
+    // Don't flash a popup for operations that finish at once.
+    let elapsed = started.elapsed();
+    if elapsed.as_millis() < 150 {
+        return;
+    }
+    const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    let tick = (elapsed.as_millis() / 100) as usize % SPINNER.len();
+    let text = if elapsed.as_secs() >= 3 {
+        format!("{} {}  ({}s)", SPINNER[tick], message, elapsed.as_secs())
+    } else {
+        format!("{} {}", SPINNER[tick], message)
+    };
+
+    let area = frame.area();
+    let width = (text.chars().count() as u16 + 6).min(area.width);
+    let height = 3.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .style(Style::default().bg(Color::Black));
+    let paragraph = Paragraph::new(text)
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(Color::White))
+        .block(block);
+    frame.render_widget(paragraph, popup);
 }
 
 /// Render a dimming overlay over the entire screen
@@ -749,6 +798,8 @@ fn render(app: &App, frame: &mut Frame) {
             screens::network_manager::render(app, frame);
         }
     }
+
+    render_busy_overlay(app, frame);
 }
 
 /// Handle key input
@@ -773,6 +824,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 | Screen::ImportWizard
         )
         && !(matches!(app.screen, Screen::Settings) && app.settings_editing)
+        // The Networks create/edit form has text fields (name, subnet, ...).
+        && !(matches!(app.screen, Screen::NetworkManager) && app.vnet_editor.is_some())
     {
         app.should_quit = true;
         return Ok(());
@@ -829,6 +882,9 @@ fn handle_main_menu(app: &mut App, key: KeyEvent) -> Result<()> {
         }
         KeyCode::Enter => {
             if app.selected_vm().is_some() {
+                // A plain launch: drop any boot mode left over from a
+                // cancelled Boot Options launch or the wizard's install boot.
+                app.boot_mode = BootMode::Normal;
                 if app.config.confirm_before_launch {
                     app.push_screen(Screen::Confirm(ConfirmAction::LaunchVm));
                 } else {
@@ -986,7 +1042,8 @@ fn handle_management(app: &mut App, key: KeyEvent) -> Result<()> {
                             // itself (before sibling auto-add) so auto-added
                             // devices count as unsaved changes (#52).
                             let auto_added = app.restore_pci_selections();
-                            app.selected_menu_item = 0;
+                            app.selected_menu_item =
+                                screens::pci_passthrough::first_relevant_index(app);
                             app.push_screen(Screen::PciPassthrough);
                             if auto_added > 0 {
                                 app.set_status(format!(
@@ -1037,20 +1094,23 @@ fn handle_management(app: &mut App, key: KeyEvent) -> Result<()> {
                                     net.map(|n| n.port_forwards.clone()).unwrap_or_default();
                                 let mac_address = net.and_then(|n| n.mac_address.clone());
 
-                                app.network_settings_state =
-                                    Some(crate::app::NetworkSettingsState {
-                                        model,
-                                        backend,
-                                        bridge_name,
-                                        port_forwards,
-                                        mac_address: mac_address.clone(),
-                                        mac_edit_buffer: mac_address.unwrap_or_default(),
-                                        editing_mac: false,
-                                        selected_field: 0,
-                                        editing_port_forwards: false,
-                                        pf_selected: 0,
-                                        adding_pf: None,
-                                    });
+                                let mut state = crate::app::NetworkSettingsState {
+                                    model,
+                                    backend,
+                                    bridge_name,
+                                    port_forwards,
+                                    mac_address: mac_address.clone(),
+                                    mac_edit_buffer: mac_address.unwrap_or_default(),
+                                    editing_mac: false,
+                                    selected_field: 0,
+                                    editing_port_forwards: false,
+                                    pf_selected: 0,
+                                    adding_pf: None,
+                                    saved: None,
+                                    confirm_discard: false,
+                                };
+                                state.saved = Some(state.snapshot());
+                                app.network_settings_state = Some(state);
                                 app.push_screen(Screen::NetworkSettings);
                             }
                         }
@@ -1177,6 +1237,17 @@ fn handle_configuration(app: &mut App, key: KeyEvent) -> Result<()> {
     Ok(())
 }
 
+/// Byte offset of the `col`th character of `s` (its length when `col` is at
+/// or past the end).
+///
+/// The script and notes editors keep the cursor column and horizontal scroll
+/// as *character* counts. Using them directly as byte offsets panicked on
+/// any non-ASCII text — including the em-dashes in the PCI passthrough
+/// section vm-curator itself writes into launch.sh.
+pub(crate) fn char_to_byte(s: &str, col: usize) -> usize {
+    s.char_indices().nth(col).map_or(s.len(), |(i, _)| i)
+}
+
 fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
     let total_lines = app.script_editor_lines.len();
 
@@ -1209,7 +1280,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1227,7 +1298,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1249,7 +1320,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.script_editor_cursor.1 = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
             }
             // Adjust horizontal scroll
@@ -1261,7 +1332,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 < line_len {
                 app.script_editor_cursor.1 += 1;
@@ -1284,7 +1355,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             app.script_editor_cursor.1 = line_len;
         }
@@ -1296,7 +1367,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1312,7 +1383,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1323,8 +1394,9 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Enter, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                let remainder = line[col..].to_string();
-                line.truncate(col);
+                let at = char_to_byte(line, col);
+                let remainder = line[at..].to_string();
+                line.truncate(at);
                 app.script_editor_lines.insert(line_idx + 1, remainder);
                 app.script_editor_cursor = (line_idx + 1, 0);
                 app.script_editor_modified = true;
@@ -1336,7 +1408,8 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
             let (line_idx, col) = app.script_editor_cursor;
             if col > 0 {
                 if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                    line.remove(col - 1);
+                    let at = char_to_byte(line, col - 1);
+                    line.remove(at);
                     app.script_editor_cursor.1 -= 1;
                     app.script_editor_modified = true;
                 }
@@ -1344,7 +1417,7 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
                 // Join with previous line
                 let current_line = app.script_editor_lines.remove(line_idx);
                 if let Some(prev_line) = app.script_editor_lines.get_mut(line_idx - 1) {
-                    let prev_len = prev_line.len();
+                    let prev_len = prev_line.chars().count();
                     prev_line.push_str(&current_line);
                     app.script_editor_cursor = (line_idx - 1, prev_len);
                     app.script_editor_modified = true;
@@ -1356,8 +1429,9 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Delete, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                if col < line.len() {
-                    line.remove(col);
+                if col < line.chars().count() {
+                    let at = char_to_byte(line, col);
+                    line.remove(at);
                     app.script_editor_modified = true;
                 } else if line_idx < total_lines - 1 {
                     // Join with next line
@@ -1375,7 +1449,8 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Tab, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert_str(col, "    ");
+                let at = char_to_byte(line, col);
+                line.insert_str(at, "    ");
                 app.script_editor_cursor.1 += 4;
                 app.script_editor_modified = true;
             }
@@ -1385,7 +1460,8 @@ fn handle_raw_script(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert(col, c);
+                let at = char_to_byte(line, col);
+                line.insert(at, c);
                 app.script_editor_cursor.1 += 1;
                 app.script_editor_modified = true;
             }
@@ -1426,7 +1502,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1442,7 +1518,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
                 let line_len = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
                 if app.script_editor_cursor.1 > line_len {
                     app.script_editor_cursor.1 = line_len;
@@ -1462,7 +1538,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.script_editor_cursor.1 = app
                     .script_editor_lines
                     .get(app.script_editor_cursor.0)
-                    .map(|l| l.len())
+                    .map(|l| l.chars().count())
                     .unwrap_or(0);
             }
             if app.script_editor_cursor.1 < app.script_editor_h_scroll {
@@ -1473,7 +1549,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 < line_len {
                 app.script_editor_cursor.1 += 1;
@@ -1494,7 +1570,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             app.script_editor_cursor.1 = line_len;
         }
@@ -1505,7 +1581,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1520,7 +1596,7 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let line_len = app
                 .script_editor_lines
                 .get(app.script_editor_cursor.0)
-                .map(|l| l.len())
+                .map(|l| l.chars().count())
                 .unwrap_or(0);
             if app.script_editor_cursor.1 > line_len {
                 app.script_editor_cursor.1 = line_len;
@@ -1531,8 +1607,9 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Enter, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                let remainder = line[col..].to_string();
-                line.truncate(col);
+                let at = char_to_byte(line, col);
+                let remainder = line[at..].to_string();
+                line.truncate(at);
                 app.script_editor_lines.insert(line_idx + 1, remainder);
                 app.script_editor_cursor = (line_idx + 1, 0);
                 app.script_editor_modified = true;
@@ -1544,14 +1621,15 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
             let (line_idx, col) = app.script_editor_cursor;
             if col > 0 {
                 if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                    line.remove(col - 1);
+                    let at = char_to_byte(line, col - 1);
+                    line.remove(at);
                     app.script_editor_cursor.1 -= 1;
                     app.script_editor_modified = true;
                 }
             } else if line_idx > 0 {
                 let current_line = app.script_editor_lines.remove(line_idx);
                 if let Some(prev_line) = app.script_editor_lines.get_mut(line_idx - 1) {
-                    let prev_len = prev_line.len();
+                    let prev_len = prev_line.chars().count();
                     prev_line.push_str(&current_line);
                     app.script_editor_cursor = (line_idx - 1, prev_len);
                     app.script_editor_modified = true;
@@ -1563,8 +1641,9 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Delete, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                if col < line.len() {
-                    line.remove(col);
+                if col < line.chars().count() {
+                    let at = char_to_byte(line, col);
+                    line.remove(at);
                     app.script_editor_modified = true;
                 } else if line_idx < total_lines - 1 {
                     let next_line = app.script_editor_lines.remove(line_idx + 1);
@@ -1581,7 +1660,8 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Tab, _) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert_str(col, "    ");
+                let at = char_to_byte(line, col);
+                line.insert_str(at, "    ");
                 app.script_editor_cursor.1 += 4;
                 app.script_editor_modified = true;
             }
@@ -1591,7 +1671,8 @@ fn handle_edit_notes(app: &mut App, key: KeyEvent) -> Result<()> {
         (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
             let (line_idx, col) = app.script_editor_cursor;
             if let Some(line) = app.script_editor_lines.get_mut(line_idx) {
-                line.insert(col, c);
+                let at = char_to_byte(line, col);
+                line.insert(at, c);
                 app.script_editor_cursor.1 += 1;
                 app.script_editor_modified = true;
             }
@@ -1780,6 +1861,30 @@ struct GlToggleResult {
     display_swapped_to_sdl: bool,
 }
 
+/// Keep the launch-time window-size override's device in sync with a 3D
+/// toggle. `VM_CURATOR_VIDEO_DEVICE` is what the setup block uses at runtime;
+/// if it still says `virtio-vga`, the override replaces `virtio-vga-gl` with a
+/// non-GL device whenever a default window size is configured.
+fn replace_video_device_var(content: &str, device: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    for line in content.lines() {
+        let indent_len = line.len() - line.trim_start().len();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("VM_CURATOR_VIDEO_DEVICE=") {
+            out.push_str(&line[..indent_len]);
+            out.push_str("VM_CURATOR_VIDEO_DEVICE=");
+            out.push_str(device);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if !content.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 /// Toggle para-virtualized 3D acceleration in a VM's launch.sh.
 ///
 /// Enable: replace `-vga <X>` with `-device virtio-vga-gl`, append `,gl=on`
@@ -1796,15 +1901,16 @@ fn toggle_vm_gl_acceleration(script_path: &std::path::Path) -> Result<GlToggleRe
         // === Disable 3D ===
         // Replace `-device virtio-vga-gl` with `-vga virtio` (best Linux default
         // when we can't recover the original VGA choice).
-        let device_re = Regex::new(r"-device\s+virtio-vga-gl(?:[,\w=-]*)?")?;
+        let device_re = Regex::new(r"-device[ \t]+virtio-vga-gl(?:[,\w=-]*)?")?;
         let after_device = device_re.replace_all(&content, "-vga virtio").to_string();
         // Strip `,gl=on` from `-display <X>,gl=on`.
-        let display_re = Regex::new(r"(-display\s+[\w-]+),gl=on")?;
-        display_re.replace_all(&after_device, "$1").to_string()
+        let display_re = Regex::new(r"(-display[ \t]+[\w-]+),gl=on")?;
+        let after_display = display_re.replace_all(&after_device, "$1").to_string();
+        replace_video_device_var(&after_display, "virtio-vga")
     } else {
         // === Enable 3D ===
         // Replace `-vga <X>` with `-device virtio-vga-gl`.
-        let vga_re = Regex::new(r"-vga\s+[\w-]+")?;
+        let vga_re = Regex::new(r"-vga[ \t]+[\w-]+")?;
         let after_vga = if vga_re.is_match(&content) {
             vga_re
                 .replace_all(&content, "-device virtio-vga-gl")
@@ -1814,7 +1920,7 @@ fn toggle_vm_gl_acceleration(script_path: &std::path::Path) -> Result<GlToggleRe
         };
         // Add `,gl=on` to `-display <X>` if not already there. Swap gtk → sdl
         // for noticeably better 3D performance.
-        let display_re = Regex::new(r"-display\s+([\w-]+)(,gl=on)?")?;
+        let display_re = Regex::new(r"-display[ \t]+([\w-]+)(,gl=on)?")?;
         let mut swapped = false;
         let after_display = display_re
             .replace_all(&after_vga, |caps: &regex::Captures| {
@@ -1829,7 +1935,7 @@ fn toggle_vm_gl_acceleration(script_path: &std::path::Path) -> Result<GlToggleRe
             })
             .to_string();
         display_swapped_to_sdl = swapped;
-        after_display
+        replace_video_device_var(&after_display, "virtio-vga-gl")
     };
 
     std::fs::write(script_path, new_content)?;
@@ -1844,7 +1950,7 @@ fn update_vm_display(script_path: &std::path::Path, new_display: &str) -> Result
 
     // Regex to match -display with optional gl=on suffix
     // Uses [\w-]+ to match hyphenated backends like spice-app
-    let display_re = Regex::new(r"-display\s+([\w-]+)(,gl=on)?")?;
+    let display_re = Regex::new(r"-display[ \t]+([\w-]+)(,gl=on)?")?;
 
     let new_content = if display_re.is_match(&content) {
         // Replace existing -display setting, preserving gl=on if present
@@ -2807,7 +2913,11 @@ fn handle_text_input(app: &mut App, context: TextInputContext, key: KeyEvent) ->
                 TextInputContext::SnapshotName => {
                     if !input.is_empty() {
                         if let Some(vm) = app.selected_vm() {
-                            if let Some(disk) = vm.config.primary_disk() {
+                            if app.running_vms.contains_key(&vm.id) {
+                                app.set_status(
+                                    "Cannot create a snapshot while the VM is running. Shut it down first.",
+                                );
+                            } else if let Some(disk) = vm.config.primary_disk() {
                                 // Spawn background thread for snapshot creation
                                 let disk_path = disk.path.clone();
                                 let name = input.clone();
@@ -3399,5 +3509,233 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn gl_toggle_keeps_window_size_override_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("launch.sh");
+        std::fs::write(
+            &script,
+            "VM_CURATOR_VIDEO_DEVICE=virtio-vga\n\
+             VM_CURATOR_VIDEO_ARGS=(-vga virtio)\n\
+             qemu-system-x86_64 \\\n\
+             \x20   \"${VM_CURATOR_VIDEO_ARGS[@]}\" \\\n\
+             \x20   -display gtk\n",
+        )
+        .unwrap();
+
+        toggle_vm_gl_acceleration(&script).unwrap();
+        let enabled = std::fs::read_to_string(&script).unwrap();
+        assert!(enabled.contains("VM_CURATOR_VIDEO_DEVICE=virtio-vga-gl"));
+        assert!(enabled.contains("VM_CURATOR_VIDEO_ARGS=(-device virtio-vga-gl)"));
+        assert!(enabled.contains("-display sdl,gl=on"));
+
+        toggle_vm_gl_acceleration(&script).unwrap();
+        let disabled = std::fs::read_to_string(&script).unwrap();
+        assert!(disabled.contains("VM_CURATOR_VIDEO_DEVICE=virtio-vga"));
+        assert!(disabled.contains("VM_CURATOR_VIDEO_ARGS=(-vga virtio)"));
+        assert!(disabled.contains("-display sdl"));
+        assert!(!disabled.contains("gl=on"));
+    }
+
+    fn test_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            vm_library_path: dir.path().to_path_buf(),
+            ..crate::config::Config::default()
+        };
+        let app = App::new_with_progress(config, |_, _, _| {}).unwrap();
+        (dir, app)
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn char_to_byte_handles_multibyte_and_out_of_range() {
+        assert_eq!(char_to_byte("a—b", 0), 0);
+        assert_eq!(char_to_byte("a—b", 1), 1);
+        assert_eq!(char_to_byte("a—b", 2), 4);
+        assert_eq!(char_to_byte("a—b", 3), 5);
+        assert_eq!(char_to_byte("a—b", 99), 5);
+    }
+
+    /// Both editors used the cursor column as a byte offset and panicked on
+    /// non-ASCII text, e.g. the em-dash vm-curator writes into launch.sh.
+    #[test]
+    fn editors_survive_non_ascii_lines() {
+        type Handler = fn(&mut App, KeyEvent) -> Result<()>;
+        let handlers: [Handler; 2] = [handle_raw_script, handle_edit_notes];
+        for handler in handlers {
+            let (_dir, mut app) = test_app();
+            app.script_editor_lines = vec!["é — ü".to_string(), "日本".to_string()];
+            app.script_editor_cursor = (0, 0);
+            app.script_editor_h_scroll = 0;
+
+            // Walk right across every character, typing and deleting as we go.
+            for _ in 0..3 {
+                handler(&mut app, press(KeyCode::Right)).unwrap();
+            }
+            handler(&mut app, press(KeyCode::Char('ß'))).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é —ß ü");
+            handler(&mut app, press(KeyCode::Backspace)).unwrap();
+            handler(&mut app, press(KeyCode::Backspace)).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é  ü");
+            handler(&mut app, press(KeyCode::Delete)).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é ü");
+            handler(&mut app, press(KeyCode::Tab)).unwrap();
+            handler(&mut app, press(KeyCode::Enter)).unwrap();
+            assert_eq!(app.script_editor_lines[0], "é     ");
+            assert_eq!(app.script_editor_lines[1], "ü");
+
+            // End of a multi-byte line, then join lines both ways.
+            handler(&mut app, press(KeyCode::Down)).unwrap();
+            handler(&mut app, press(KeyCode::End)).unwrap();
+            assert_eq!(app.script_editor_cursor, (2, 2));
+            handler(&mut app, press(KeyCode::Home)).unwrap();
+            handler(&mut app, press(KeyCode::Backspace)).unwrap();
+            assert_eq!(app.script_editor_lines[1], "ü日本");
+            assert_eq!(app.script_editor_cursor, (1, 1));
+        }
+    }
+
+    fn pci(addr: &str, class_code: u32, group: u32) -> crate::hardware::PciDevice {
+        crate::hardware::PciDevice {
+            address: addr.to_string(),
+            vendor_id: 0x10de,
+            device_id: 0x2860,
+            class_code,
+            vendor_name: "Vendor".to_string(),
+            device_name: "Device".to_string(),
+            driver: None,
+            iommu_group: Some(group),
+            is_boot_vga: false,
+            subsystem_vendor_id: 0,
+            subsystem_device_id: 0,
+        }
+    }
+
+    /// The PCI screen's cursor used to start on index 0 - normally the host
+    /// bridge, which the list hides - and Space selected it.
+    #[test]
+    fn pci_space_cannot_select_hidden_host_bridge() {
+        let (_dir, mut app) = test_app();
+        app.pci_devices = vec![
+            pci("0000:00:00.0", 0x060000, 0), // host bridge
+            pci("0000:04:00.0", 0x030000, 7), // GPU
+        ];
+        app.selected_pci_devices.clear();
+        app.config.enable_multi_gpu_passthrough = true;
+        app.screen = Screen::PciPassthrough;
+
+        // Stale cursor on the hidden device: Space must not select it.
+        app.selected_menu_item = 0;
+        screens::pci_passthrough::handle_key(&mut app, press(KeyCode::Char(' '))).unwrap();
+        assert!(app.selected_pci_devices.is_empty());
+
+        // And the model refuses infrastructure outright.
+        assert!(app.toggle_pci_device(0).is_empty());
+        assert!(app.selected_pci_devices.is_empty());
+
+        assert_eq!(screens::pci_passthrough::first_relevant_index(&app), 1);
+    }
+
+    /// The Boot Options choice leaked into later launches: after an install
+    /// boot (or a cancelled one), Enter on the main menu booted the installer
+    /// again instead of the disk.
+    #[test]
+    fn boot_mode_is_one_shot() {
+        let (_dir, mut app) = test_app();
+        app.boot_mode = BootMode::Install;
+        assert_eq!(app.take_launch_options().boot_mode, BootMode::Install);
+        assert_eq!(app.boot_mode, BootMode::Normal);
+        assert_eq!(app.take_launch_options().boot_mode, BootMode::Normal);
+    }
+
+    /// Wait for the worker thread behind `app.loading`, as the event loop does.
+    fn wait_for_background(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.loading {
+            assert!(
+                Instant::now() < deadline,
+                "background operation never finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            app.check_background_results();
+        }
+    }
+
+    /// Creating a VM (which may copy a multi-gigabyte disk) must not run on
+    /// the UI thread: Enter returns at once with the app marked busy, and the
+    /// wizard is closed by the result arriving on the background channel.
+    #[test]
+    fn create_runs_in_background_and_finishes_the_wizard() {
+        use crate::wizard_types::{CreateWizardState, DiskAction, WizardDiskSource, WizardStep};
+
+        let (dir, mut app) = test_app();
+        let source = dir.path().join("source.raw");
+        std::fs::write(&source, b"raw disk fixture").unwrap();
+
+        app.wizard_state = Some(CreateWizardState {
+            step: WizardStep::Confirm,
+            vm_name: "Background VM".to_string(),
+            folder_name: "background-vm".to_string(),
+            disk_source: WizardDiskSource::ExistingImage,
+            existing_disk_path: Some(source),
+            existing_disk_action: DiskAction::Copy,
+            auto_launch: false,
+            ..CreateWizardState::default()
+        });
+        app.push_screen(Screen::CreateWizard);
+
+        screens::create_wizard::handle_key(&mut app, press(KeyCode::Enter)).unwrap();
+        assert!(app.loading, "creation should be handed to a worker thread");
+        assert!(app.loading_message.is_some());
+        assert!(
+            app.wizard_state.is_some(),
+            "wizard stays open until the result arrives"
+        );
+
+        wait_for_background(&mut app);
+        assert!(app.loading_message.is_none());
+        assert!(app.wizard_state.is_none());
+        assert_ne!(app.screen, Screen::CreateWizard);
+        assert!(dir.path().join("background-vm/launch.sh").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("background-vm/background-vm.raw")).unwrap(),
+            b"raw disk fixture"
+        );
+        assert!(app.vms.iter().any(|vm| vm.id == "background-vm"));
+    }
+
+    /// A failed creation reports into the still-open wizard.
+    #[test]
+    fn create_failure_is_reported_in_the_wizard() {
+        use crate::wizard_types::{CreateWizardState, DiskAction, WizardDiskSource, WizardStep};
+
+        let (dir, mut app) = test_app();
+        app.wizard_state = Some(CreateWizardState {
+            step: WizardStep::Confirm,
+            vm_name: "Broken".to_string(),
+            folder_name: "broken".to_string(),
+            disk_source: WizardDiskSource::ExistingImage,
+            existing_disk_path: Some(dir.path().join("does-not-exist.raw")),
+            existing_disk_action: DiskAction::Copy,
+            ..CreateWizardState::default()
+        });
+        app.push_screen(Screen::CreateWizard);
+
+        screens::create_wizard::handle_key(&mut app, press(KeyCode::Enter)).unwrap();
+        wait_for_background(&mut app);
+
+        let state = app
+            .wizard_state
+            .as_ref()
+            .expect("wizard stays open on failure");
+        let message = state.error_message.clone().unwrap_or_default();
+        assert!(message.contains("Failed to create VM"), "{message}");
+        assert_eq!(app.screen, Screen::CreateWizard);
     }
 }

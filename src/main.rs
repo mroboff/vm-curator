@@ -209,8 +209,12 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         // Best effort restoration - ignore errors since we may be panicking
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
-        let _ = crossterm::cursor::Show;
+        let _ = execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            crossterm::cursor::Show
+        );
     }
 }
 

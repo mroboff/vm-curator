@@ -15,7 +15,8 @@ pub fn is_btrfs(path: &Path) -> bool {
     // Use stat -f to get filesystem type
     // This is more portable than using libc statfs directly
     let output = Command::new("stat")
-        .args(["-f", "-c", "%t", path.to_str().unwrap_or("")])
+        .args(["-f", "-c", "%t", "--"])
+        .arg(path)
         .output();
 
     match output {
@@ -87,7 +88,8 @@ fn is_btrfs_from_mounts(path: &Path) -> bool {
 /// are created in them, as the attribute only affects new files.
 pub fn disable_cow(path: &Path) -> Result<()> {
     let output = Command::new("chattr")
-        .args(["+C", path.to_str().unwrap_or("")])
+        .args(["+C", "--"])
+        .arg(path)
         .output()
         .context("Failed to run chattr command")?;
 
@@ -127,6 +129,80 @@ pub fn setup_vm_directory(path: &Path) -> Result<bool> {
     }
 
     Ok(false)
+}
+
+/// A directory only this user can write to, for files that are later run or
+/// read with elevated privileges.
+///
+/// World-writable `/tmp` is the wrong place for those: with a predictable
+/// name another local user can pre-create or swap the file between our write
+/// and the `sudo`/`pkexec` that consumes it. `$XDG_RUNTIME_DIR` is a per-user
+/// `0700` tmpfs; the fallback is a `0700` directory under the user's config.
+pub fn private_work_dir() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .or_else(dirs::config_dir)
+        .ok_or_else(|| std::io::Error::other("no runtime or config directory available"))?;
+    let dir = base.join("vm-curator").join("run");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Write `content` to `name` inside [`private_work_dir`] with permission
+/// bits `mode`, replacing any earlier file of that name. The file is created
+/// exclusively (`O_EXCL`), so a symlink planted at the path is never followed.
+pub fn write_private_file(
+    name: &str,
+    content: &str,
+    mode: u32,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = private_work_dir()?.join(name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&path)?;
+    file.write_all(content.as_bytes())?;
+    Ok(path)
+}
+
+/// Locate an executable the way a shell would, without spawning `which`.
+///
+/// A name containing `/` is checked as a path; otherwise each `$PATH` entry
+/// is tried in order. Only regular files with an execute bit count.
+pub fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn is_executable(path: &Path) -> bool {
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        let path = std::path::PathBuf::from(name);
+        return is_executable(&path).then_some(path);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
 }
 
 #[cfg(test)]

@@ -285,7 +285,10 @@ pub enum UdevInstallResult {
     Error(String),
 }
 
-/// Generate udev rules content for USB passthrough
+/// Generate udev rules content for USB passthrough.
+///
+/// Match vendor *and* product: a vendor-only rule with `MODE="0666"` would
+/// make every device from that vendor accessible, not just the selected one.
 pub fn generate_udev_rules(devices: &[UsbDevice]) -> String {
     let mut rules = String::new();
     rules.push_str("# USB Passthrough rules for QEMU (managed by vm-curator)\n");
@@ -293,22 +296,37 @@ pub fn generate_udev_rules(devices: &[UsbDevice]) -> String {
         "# These rules allow non-root users to access USB devices for VM passthrough\n\n",
     );
 
-    // Collect unique vendor IDs to avoid duplicate rules
-    let mut seen_vendors = std::collections::HashSet::new();
-
+    let mut seen = std::collections::HashSet::new();
     for device in devices {
-        if seen_vendors.insert(device.vendor_id) {
-            rules.push_str(&format!(
-                "# {} devices\n",
-                if device.vendor_name.is_empty() {
-                    format!("Vendor {:04x}", device.vendor_id)
-                } else {
-                    device.vendor_name.clone()
-                }
-            ));
+        if !seen.insert((device.vendor_id, device.product_id)) {
+            continue;
+        }
+
+        // USB descriptor strings are attacker-controlled. Keep them out of
+        // rule syntax: a newline in a manufacturer name could inject a rule.
+        let vendor_label: String = if device.vendor_name.is_empty() {
+            format!("Vendor {:04x}", device.vendor_id)
+        } else {
+            device
+                .vendor_name
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        };
+        rules.push_str(&format!(
+            "# {} ({:04x}:{:04x})\n",
+            vendor_label, device.vendor_id, device.product_id
+        ));
+        if device.product_id == 0 {
+            // No product ID to match; keep the vendor-wide rule as a fallback.
             rules.push_str(&format!(
                 "SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{:04x}\", MODE=\"0666\"\n\n",
                 device.vendor_id
+            ));
+        } else {
+            rules.push_str(&format!(
+                "SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{:04x}\", ATTR{{idProduct}}==\"{:04x}\", MODE=\"0666\"\n\n",
+                device.vendor_id, device.product_id
             ));
         }
     }
@@ -319,8 +337,6 @@ pub fn generate_udev_rules(devices: &[UsbDevice]) -> String {
 /// Install udev rules for USB passthrough
 /// Uses pkexec (graphical sudo) if available, falls back to sudo
 pub fn install_udev_rules(devices: &[UsbDevice]) -> UdevInstallResult {
-    use std::os::unix::fs::PermissionsExt;
-
     if devices.is_empty() {
         return UdevInstallResult::Error("No devices selected".to_string());
     }
@@ -328,30 +344,15 @@ pub fn install_udev_rules(devices: &[UsbDevice]) -> UdevInstallResult {
     let rules_content = generate_udev_rules(devices);
     let rules_path = "/etc/udev/rules.d/99-vm-curator-usb.rules";
 
-    // Write rules to a temporary file with unique name (pid + timestamp)
-    let temp_path = format!(
-        "/tmp/vm-curator-usb-rules-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-
-    // Create file with restrictive permissions (0600) before writing content
-    let file_result = std::fs::File::create(&temp_path)
-        .and_then(|file| {
-            let mut perms = file.metadata()?.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(&temp_path, perms)?;
-            Ok(())
-        })
-        .and_then(|_| std::fs::write(&temp_path, &rules_content));
-
-    if let Err(e) = file_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return UdevInstallResult::Error(format!("Failed to write temp file: {}", e));
-    }
+    // Write the rules where only this user can touch them (not /tmp): the
+    // file is about to be copied into /etc by root.
+    let temp_path = match crate::fs::write_private_file("usb-rules.tmp", &rules_content, 0o600) {
+        Ok(path) => path,
+        Err(e) => return UdevInstallResult::Error(format!("Failed to write temp file: {}", e)),
+    };
+    let Some(temp_path) = temp_path.to_str().map(str::to_string) else {
+        return UdevInstallResult::Error("Temp file path is not valid UTF-8".to_string());
+    };
 
     // Try pkexec first (graphical sudo prompt), then fall back to sudo
     let install_result = try_pkexec_install(&temp_path, rules_path)
@@ -381,13 +382,7 @@ fn try_pkexec_install(temp_path: &str, rules_path: &str) -> Option<bool> {
     use std::process::Command;
 
     // Check if pkexec is available
-    if Command::new("which")
-        .arg("pkexec")
-        .output()
-        .ok()?
-        .status
-        .success()
-    {
+    if crate::fs::find_in_path("pkexec").is_some() {
         // Use pkexec to copy the file
         let status = Command::new("pkexec")
             .args(["cp", temp_path, rules_path])
@@ -404,15 +399,7 @@ fn try_sudo_install(temp_path: &str, rules_path: &str) -> Option<bool> {
     use std::process::{Command, Stdio};
 
     // Check if sudo is available
-    if !Command::new("which")
-        .arg("sudo")
-        .output()
-        .ok()?
-        .status
-        .success()
-    {
-        return None;
-    }
+    crate::fs::find_in_path("sudo")?;
 
     // Use sudo with -A flag to use SSH_ASKPASS or similar for password prompt
     // If that fails, try regular sudo which will use the terminal

@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use crate::app::{App, Screen};
-use crate::hardware::{check_multi_gpu_passthrough_status, LookingGlassConfig};
+use crate::hardware::{check_multi_gpu_passthrough_status_cached, LookingGlassConfig};
 
 /// Render the multi-GPU setup screen
 pub fn render(app: &App, frame: &mut Frame) {
@@ -76,7 +76,8 @@ pub fn render(app: &App, frame: &mut Frame) {
 
 /// Render system status panel
 fn render_system_status(frame: &mut Frame, area: Rect) {
-    let status = check_multi_gpu_passthrough_status();
+    // Drawn every frame: use the cached probe, never a fresh sysfs walk.
+    let status = check_multi_gpu_passthrough_status_cached();
 
     let mut lines = Vec::new();
 
@@ -130,7 +131,7 @@ fn render_system_status(frame: &mut Frame, area: Rect) {
     ]));
 
     // Looking Glass check
-    let lg_client = LookingGlassConfig::find_client();
+    let lg_client = LookingGlassConfig::find_client_cached();
     let lg_ok = lg_client.is_some();
     let lg_icon = if lg_ok { "[+]" } else { "[-]" };
     let lg_style = if lg_ok { Color::Green } else { Color::Yellow };

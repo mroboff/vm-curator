@@ -136,7 +136,11 @@ impl HierarchyConfig {
                 }
             })
             .collect();
-        subcategories.sort_by_key(|s| (s.family.clone(), s.order));
+        // Patterns are tried in this order and the first match wins. The
+        // "other" family holds the catch-all `.*`, so it must come last:
+        // sorted purely by family id it preceded research, retro, unix and
+        // utilities and swallowed every VM in those families.
+        subcategories.sort_by_key(|s| (s.family == "other", s.family.clone(), s.order));
 
         // Compile patterns
         let mut compiled_patterns = Vec::new();
@@ -188,5 +192,52 @@ impl HierarchyConfig {
             .iter()
             .filter(|s| s.family == family_id)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_hierarchy_parses() {
+        let hierarchy = HierarchyConfig::load_embedded();
+        assert!(
+            hierarchy.families.len() >= 10,
+            "hierarchy.toml should define the OS families, got {}",
+            hierarchy.families.len()
+        );
+        assert!(!hierarchy.subcategories.is_empty());
+        assert_eq!(hierarchy.categorize("windows-95").0, "microsoft");
+        assert_eq!(hierarchy.categorize("linux-debian").0, "linux");
+        assert_eq!(hierarchy.categorize("not-a-known-os").0, "other");
+    }
+
+    /// Families that sort after "other" alphabetically used to be swallowed
+    /// by its catch-all pattern.
+    #[test]
+    fn catch_all_does_not_shadow_later_families() {
+        let hierarchy = HierarchyConfig::load_embedded();
+        for family in ["research", "retro", "unix", "utilities"] {
+            let subcat = hierarchy
+                .subcategories
+                .iter()
+                .find(|s| s.family == family)
+                .unwrap_or_else(|| panic!("no subcategory in family {family}"));
+            let reachable = hierarchy
+                .compiled_patterns
+                .iter()
+                .any(|cp| cp.family_id == family);
+            assert!(reachable, "{family} has no patterns");
+            assert_eq!(
+                hierarchy.subcategories.last().map(|s| s.family.as_str()),
+                Some("other"),
+                "catch-all family must be matched last ({})",
+                subcat.id
+            );
+        }
+        assert_eq!(hierarchy.categorize("plan9").0, "research");
+        assert_eq!(hierarchy.categorize("freedos").0, "retro");
+        assert_eq!(hierarchy.categorize("solaris-10").0, "unix");
     }
 }

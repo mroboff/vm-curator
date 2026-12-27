@@ -9,7 +9,9 @@ use std::fs;
 use std::os::unix::fs as unix_fs;
 use std::path::{Path, PathBuf};
 
-use crate::wizard_types::{ImportDiskAction, ImportSource, ImportableVm, WizardQemuConfig};
+use crate::wizard_types::{
+    DiskImageFormat, ImportDiskAction, ImportSource, ImportableVm, WizardQemuConfig,
+};
 
 // =========================================================================
 // libvirt XML Parsing
@@ -69,6 +71,7 @@ struct LibvirtParse {
     // Current <disk> being parsed
     in_disk: bool,
     current_disk_bus: String,
+    current_disk_device: String,
     current_disk_source: PathBuf,
 
     // Current <interface> being parsed
@@ -140,6 +143,7 @@ impl LibvirtParse {
             "disk" => {
                 self.in_disk = true;
                 self.current_disk_bus.clear();
+                self.current_disk_device = find_attr(e, b"device").unwrap_or_default();
                 self.current_disk_source = PathBuf::new();
             }
             "interface" => {
@@ -227,8 +231,19 @@ impl LibvirtParse {
     fn handle_end(&mut self, tag: &str) {
         if tag == "disk" && self.in_disk {
             if !self.current_disk_source.as_os_str().is_empty() {
-                self.disk_paths.push(self.current_disk_source.clone());
-                self.disk_buses.push(self.current_disk_bus.clone());
+                // libvirt marks CD-ROMs/floppies with device='cdrom'/'floppy'.
+                // They are media, not VM system/data disks: importing one as a
+                // disk can make an ISO the primary boot device.
+                if matches!(self.current_disk_device.as_str(), "" | "disk") {
+                    self.disk_paths.push(self.current_disk_source.clone());
+                    self.disk_buses.push(self.current_disk_bus.clone());
+                } else {
+                    self.import_notes.push(format!(
+                        "Skipped {} device: {}",
+                        self.current_disk_device,
+                        self.current_disk_source.display()
+                    ));
+                }
             }
             self.in_disk = false;
         }
@@ -407,10 +422,10 @@ fn convert_memory_to_kib(val: u64, unit: &str) -> u64 {
         "b" | "bytes" => val / 1024,
         "KB" => val,
         "KiB" | "k" => val,
-        "MB" => val * 1000 / 1024,
-        "MiB" | "M" => val * 1024,
-        "GB" => val * 1000 * 1000 / 1024,
-        "GiB" | "G" => val * 1024 * 1024,
+        "MB" => val.saturating_mul(1000 * 1000) / 1024,
+        "MiB" | "M" => val.saturating_mul(1024),
+        "GB" => val.saturating_mul(1000 * 1000 * 1000) / 1024,
+        "GiB" | "G" => val.saturating_mul(1024 * 1024),
         _ => val, // default KiB
     }
 }
@@ -702,6 +717,82 @@ pub fn parse_config_file(path: &Path) -> Result<ImportableVm> {
 // Import Execution
 // =========================================================================
 
+const EXTRA_DISKS_MARKER_START: &str =
+    "# >>> Imported additional disks (managed by vm-curator) >>>";
+const EXTRA_DISKS_MARKER_END: &str = "# <<< Imported additional disks <<<";
+
+/// QEMU `if=` value safe for extra disks. Imported bus names can include
+/// `usb`, which is not a valid `-drive if=` value.
+fn extra_disk_interface(interface: &str) -> &str {
+    match interface {
+        "virtio" | "ide" | "scsi" => interface,
+        _ => "virtio",
+    }
+}
+
+/// Interface and `index=` for the `n`th extra disk (0-based).
+///
+/// The generated script's install and `--cdrom` modes attach the ISO as
+/// `-drive ...,media=cdrom,index=1`, which is IDE unit 1. An extra IDE disk
+/// on that unit makes QEMU refuse to start ("drive with bus=0, unit=1
+/// (index=1) exists"), so IDE extras start at unit 2. The i440fx IDE
+/// controller only has units 0-3; disks beyond that fall back to virtio
+/// rather than producing a script that cannot launch.
+fn extra_disk_slot(interface: &str, n: usize) -> (&str, usize) {
+    const IDE_CDROM_UNIT: usize = 1;
+    const IDE_LAST_UNIT: usize = 3;
+    if interface == "ide" {
+        let unit = n + IDE_CDROM_UNIT + 1;
+        if unit <= IDE_LAST_UNIT {
+            ("ide", unit)
+        } else {
+            ("virtio", n + 1)
+        }
+    } else {
+        (interface, n + 1)
+    }
+}
+
+/// Build the managed section that attaches disks after the first one.
+fn extra_disks_section(disks: &[(String, DiskImageFormat)], interface: &str) -> String {
+    if disks.is_empty() {
+        return String::new();
+    }
+
+    let mut section = String::new();
+    section.push_str(EXTRA_DISKS_MARKER_START);
+    section.push('\n');
+    section.push_str("EXTRA_DISKS_ARGS=(\n");
+    for (i, (filename, format)) in disks.iter().enumerate() {
+        let (interface, index) = extra_disk_slot(interface, i);
+        section.push_str("    -drive\n");
+        section.push_str(&format!(
+            "    file=\"$VM_DIR\"/{},format={},if={},index={},media=disk\n",
+            crate::vm::create::shell_escape(filename),
+            format.as_str(),
+            interface,
+            index
+        ));
+    }
+    section.push_str(")\n");
+    section.push_str(EXTRA_DISKS_MARKER_END);
+    section.push('\n');
+    section
+}
+
+/// Append imported disks 2..N to every QEMU invocation in the generated script.
+fn attach_extra_disks(
+    script: &str,
+    disks: &[(String, DiskImageFormat)],
+    interface: &str,
+) -> String {
+    let section = extra_disks_section(disks, interface);
+    if section.is_empty() {
+        return script.to_string();
+    }
+    crate::vm::lifecycle::insert_args_section(script, &section, "\"${EXTRA_DISKS_ARGS[@]}\"")
+}
+
 /// Execute the import: create VM directory, handle disks, generate launch script
 pub fn execute_import(
     library_path: &Path,
@@ -715,20 +806,54 @@ pub fn execute_import(
         write_launch_script, write_vm_metadata,
     };
 
+    // Refuse to create a VM whose launch script points at a disk that does not
+    // exist. A config-only import is better served by the creation wizard.
+    if !vm.disk_paths.iter().any(|path| path.exists()) {
+        bail!(
+            "No existing disk images to import. Copy the VM's disk next to its \
+             config (or fix the paths in the config) and try again."
+        );
+    }
+
+    // Only regular image files can be imported. A config may name a block
+    // device (`<disk type='block'>`), a directory or a FIFO: "copy" would then
+    // image an entire physical disk into the library and "move" would rename
+    // the device node itself. Checked before anything is created.
+    for disk_path in vm.disk_paths.iter().filter(|p| p.exists()) {
+        let is_file = fs::metadata(disk_path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            bail!(
+                "{} is not a regular disk image file (block devices and \
+                 directories cannot be imported). Create the VM with the \
+                 creation wizard's physical-disk option instead.",
+                disk_path.display()
+            );
+        }
+    }
+
     let vm_dir = create_vm_directory(library_path, folder_name)?;
 
-    // Handle each disk
-    let mut disk_filenames: Vec<String> = Vec::new();
-    for (i, disk_path) in vm.disk_paths.iter().enumerate() {
+    // Handle each disk. Name disks by import order, not by their index in the
+    // source XML: a missing first disk must not make the second disk `-disk2`.
+    let mut disk_entries: Vec<(String, DiskImageFormat)> = Vec::new();
+    for disk_path in &vm.disk_paths {
         if !disk_path.exists() {
             continue;
         }
 
         let disk_format = detect_existing_disk_image_format(disk_path);
-        let disk_filename = if i == 0 {
+        let disk_index = disk_entries.len();
+        let disk_filename = if disk_index == 0 {
             format!("{}.{}", folder_name, disk_format.extension())
         } else {
-            format!("{}-disk{}.{}", folder_name, i + 1, disk_format.extension())
+            format!(
+                "{}-disk{}.{}",
+                folder_name,
+                disk_index + 1,
+                disk_format.extension()
+            )
         };
 
         let dest = vm_dir.join(&disk_filename);
@@ -770,21 +895,26 @@ pub fn execute_import(
             }
         }
 
-        disk_filenames.push(disk_filename);
+        disk_entries.push((disk_filename, disk_format));
     }
 
-    // Generate launch script using the first disk
-    let default_disk = format!("{}.qcow2", folder_name);
-    let primary_disk = disk_filenames.first().unwrap_or(&default_disk);
+    let (primary_disk, extra_disks) = disk_entries
+        .split_first()
+        .context("No usable disk images to import")?;
 
     let script_content = generate_launch_script_with_os(
         vm_name,
-        primary_disk.as_str(),
+        primary_disk.0.as_str(),
         None,
         false,
         &vm.qemu_config,
         vm.detected_os_profile.as_deref(),
         None,
+    );
+    let script_content = attach_extra_disks(
+        &script_content,
+        extra_disks,
+        extra_disk_interface(&vm.qemu_config.disk_interface),
     );
 
     write_launch_script(&vm_dir, &script_content)?;

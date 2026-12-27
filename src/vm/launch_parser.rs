@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::qemu_config::*;
-use crate::commands::qemu_img;
 
 /// Parse a launch.sh script and extract QEMU configuration
 pub fn parse_launch_script(script_path: &Path, content: &str) -> Result<QemuConfig> {
@@ -94,20 +93,24 @@ fn extract_memory(content: &str) -> Option<u32> {
             continue;
         }
 
-        // Look for -m flag
+        // Look for -m flag. QEMU's default unit is MiB, so a bare
+        // `-m 16` is 16 MiB — not 16 GiB. Treat the suffix explicitly;
+        // retro profiles really do use 8/16/32M.
         if let Some(idx) = line.find("-m ") {
             let rest = &line[idx + 3..];
-            let value: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(mem) = value.parse::<u32>() {
-                // Check for G suffix
-                if rest.contains('G') {
-                    return Some(mem * 1024);
-                }
-                // If less than 64, probably gigabytes
-                if mem < 64 {
-                    return Some(mem * 1024);
-                }
-                return Some(mem);
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(mem) = digits.parse::<u32>() {
+                let suffix = rest[digits.len()..].chars().next();
+                let memory_mb = match suffix {
+                    Some('G' | 'g') => mem.saturating_mul(1024),
+                    Some('K' | 'k') => (mem / 1024).max(1),
+                    Some('T' | 't') => mem.saturating_mul(1024 * 1024),
+                    Some('M' | 'm') | None => mem,
+                    // Unknown suffix: QEMU will reject it, but keep the
+                    // numeric value visible rather than guessing GiB.
+                    Some(_) => mem,
+                };
+                return Some(memory_mb);
             }
         }
     }
@@ -203,6 +206,27 @@ fn extract_vga(content: &str) -> Option<VgaType> {
                 return Some(VgaType::from_str(&vga));
             }
         }
+
+        // vm-curator's 3D and window-size paths use `-device <vga>` instead of
+        // `-vga <type>`. Without this, a virtio-vga-gl VM looks like the
+        // default `std` in `vm-curator info` and the configuration screen.
+        if let Some(idx) = line.find("-device ") {
+            let rest = &line[idx + 8..];
+            let device: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '\\' && *c != ',' && *c != ')')
+                .collect();
+            let mapped = match device.as_str() {
+                "VGA" => Some(VgaType::Std),
+                "virtio-vga" | "virtio-vga-gl" => Some(VgaType::Virtio),
+                "qxl-vga" => Some(VgaType::Qxl),
+                "vmware-svga" => Some(VgaType::Vmware),
+                _ => None,
+            };
+            if mapped.is_some() {
+                return mapped;
+            }
+        }
     }
     None
 }
@@ -278,25 +302,29 @@ fn extract_shell_variables(content: &str, vm_dir: &Path) -> HashMap<String, Stri
 
 /// Extract a quoted value, handling nested quotes and command substitutions
 fn extract_quoted_value(s: &str) -> String {
-    if s.starts_with('"') {
-        // Find the matching closing quote, accounting for nested quotes in $()
-        let chars: Vec<char> = s.chars().collect();
+    if let Some(body) = s.strip_prefix('"') {
+        // Find the matching closing quote, accounting for nested quotes in
+        // $(). Work in byte offsets from `char_indices`: indexing the string
+        // with a char count panics on non-ASCII text, and an unclosed quote
+        // (a value continued on the next line) must not panic either — it
+        // simply runs to the end of the line.
         let mut depth = 0;
-        let mut end_idx = s.len() - 1;
-
-        for (i, &c) in chars.iter().enumerate().skip(1) {
+        let mut end = body.len();
+        let mut prev = '"';
+        for (i, c) in body.char_indices() {
             match c {
-                '(' if i > 0 && chars[i - 1] == '$' => depth += 1,
+                '(' if prev == '$' => depth += 1,
                 ')' if depth > 0 => depth -= 1,
                 '"' if depth == 0 => {
-                    end_idx = i;
+                    end = i;
                     break;
                 }
                 _ => {}
             }
+            prev = c;
         }
 
-        s[1..end_idx].to_string()
+        body[..end].to_string()
     } else if let Some(stripped) = s.strip_prefix('\'') {
         // Single quotes don't nest - find first closing quote
         if let Some(end) = stripped.find('\'') {
@@ -346,14 +374,19 @@ fn expand_variables(s: &str, vars: &HashMap<String, String>, vm_dir: &Path) -> S
         }
     }
 
+    // Longest names first, so `$DISK` cannot clobber the start of `$DISK_2`
+    // (HashMap iteration order made that nondeterministic).
+    let mut names: Vec<&String> = vars.keys().collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
     // Expand ${VAR} format
-    for (name, value) in vars {
-        result = result.replace(&format!("${{{}}}", name), value);
+    for name in &names {
+        result = result.replace(&format!("${{{}}}", name), &vars[*name]);
     }
 
     // Expand $VAR format (must be done after ${VAR} to avoid partial matches)
-    for (name, value) in vars {
-        result = result.replace(&format!("${}", name), value);
+    for name in &names {
+        result = result.replace(&format!("${}", name), &vars[*name]);
     }
 
     // Handle $HOME
@@ -448,7 +481,7 @@ fn extract_disks(content: &str, vm_dir: &Path) -> Vec<DiskConfig> {
                 if let Some(path) = extract_path_from_arg(rest) {
                     let expanded = expand_variables(&path, &vars, vm_dir);
                     let full_path = resolve_path(&expanded, vm_dir);
-                    let format = guess_disk_format(&full_path);
+                    let format = guess_disk_format(&full_path, DiskRole::System, None);
                     disks.push(DiskConfig {
                         path: full_path,
                         format,
@@ -471,7 +504,7 @@ fn extract_disks(content: &str, vm_dir: &Path) -> Vec<DiskConfig> {
                 } else {
                     DiskRole::System
                 };
-                let format = guess_disk_format(&full_path);
+                let format = guess_disk_format(&full_path, role, declared_drive_format(line));
                 let interface = if line.contains("if=virtio") {
                     "virtio"
                 } else if line.contains("if=scsi") {
@@ -549,32 +582,130 @@ fn resolve_path(path: &str, vm_dir: &Path) -> PathBuf {
     }
 }
 
-/// Detect disk format using qemu-img info, falling back to extension-based guessing
-fn guess_disk_format(path: &Path) -> DiskFormat {
-    // Physical block devices are always raw; don't probe them with qemu-img
-    // (the device node may not be readable by the current user).
+/// Work out a drive's image format without running `qemu-img`.
+///
+/// Discovery used to spawn `qemu-img info` for every existing file named in
+/// every launch.sh - firmware and ISOs included - which on a large library
+/// meant well over a hundred sequential subprocesses at startup and on every
+/// CLI command. Instead:
+///
+/// * firmware and install media are never opened: the script's `format=`
+///   (or the file extension) is all that is needed for them;
+/// * disks are identified by their header magic, read directly;
+/// * if the header is not one we know, the script's explicit `format=` wins,
+///   then the extension.
+fn guess_disk_format(path: &Path, role: DiskRole, declared: Option<&str>) -> DiskFormat {
+    // Physical block devices are always raw; don't open them (the device
+    // node may not be readable by the current user).
     if path.starts_with("/dev") {
         return DiskFormat::Raw;
     }
 
-    // First, try to detect the actual format using qemu-img info
-    if path.exists() {
-        if let Some(format_str) = qemu_img::detect_disk_format(path) {
-            return match format_str.to_lowercase().as_str() {
-                "qcow2" => DiskFormat::Qcow2,
-                "raw" => DiskFormat::Raw,
-                "vmdk" => DiskFormat::Vmdk,
-                "vdi" => DiskFormat::Vdi,
-                other => DiskFormat::Other(other.to_string()),
-            };
+    let mut readable_without_magic = false;
+    if role == DiskRole::System {
+        match sniff_disk_format(path) {
+            Some(Some(format)) => return format,
+            Some(None) => readable_without_magic = true,
+            None => {}
         }
     }
 
-    // Fall back to extension-based detection if qemu-img fails or file doesn't exist
+    if let Some(declared) = declared {
+        return disk_format_from_name(declared);
+    }
+
+    // A readable disk with no known header is a raw image whatever it is
+    // called (this is also what `qemu-img info` reports for it).
+    if readable_without_magic {
+        return DiskFormat::Raw;
+    }
+
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(DiskFormat::from_extension)
         .unwrap_or(DiskFormat::Raw)
+}
+
+fn disk_format_from_name(name: &str) -> DiskFormat {
+    match name.to_lowercase().as_str() {
+        "qcow2" => DiskFormat::Qcow2,
+        "raw" => DiskFormat::Raw,
+        "vmdk" => DiskFormat::Vmdk,
+        "vdi" => DiskFormat::Vdi,
+        other => DiskFormat::Other(other.to_string()),
+    }
+}
+
+/// The value of `format=` in a `-drive` option list, if present.
+fn declared_drive_format(line: &str) -> Option<&str> {
+    let idx = line.find("format=")?;
+    // Must be an option of its own, not the tail of another key.
+    if idx > 0 && !matches!(line.as_bytes()[idx - 1], b',' | b' ' | b'"' | b'\'') {
+        return None;
+    }
+    let rest = &line[idx + "format=".len()..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// Identify an image by its header magic. The outer `None` means the file
+/// could not be read; `Some(None)` means it was read and has no header we
+/// recognise (raw images have none).
+fn sniff_disk_format(path: &Path) -> Option<Option<DiskFormat>> {
+    use std::io::Read;
+
+    let mut header = [0u8; 72];
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(sniff_disk_header(&header[..filled]))
+}
+
+fn sniff_disk_header(header: &[u8]) -> Option<DiskFormat> {
+    let other = |name: &str| Some(DiskFormat::Other(name.to_string()));
+
+    if header.starts_with(b"QFI\xfb") {
+        // Same magic for the legacy v1 format; the big-endian version follows.
+        let version = header
+            .get(4..8)
+            .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
+        return match version {
+            Some(1) => other("qcow"),
+            _ => Some(DiskFormat::Qcow2),
+        };
+    }
+    if header.starts_with(b"KDMV")
+        || header.starts_with(b"COWD")
+        || header.starts_with(b"# Disk DescriptorFile")
+    {
+        return Some(DiskFormat::Vmdk);
+    }
+    // VirtualBox VDI: image signature 0xBEDA107F (little-endian) at 0x40.
+    if header.get(0x40..0x44) == Some(&[0x7f, 0x10, 0xda, 0xbe]) {
+        return Some(DiskFormat::Vdi);
+    }
+    if header.starts_with(b"vhdxfile") {
+        return other("vhdx");
+    }
+    if header.starts_with(b"conectix") {
+        return other("vpc");
+    }
+    if header.starts_with(b"QED\0") {
+        return other("qed");
+    }
+    if header.starts_with(b"LUKS\xba\xbe") {
+        return other("luks");
+    }
+    None
 }
 
 /// Extract network configuration

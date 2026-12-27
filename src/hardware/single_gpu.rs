@@ -240,6 +240,14 @@ pub fn detect_gpu_driver(device: &PciDevice) -> GpuDriver {
         }
     }
 }
+/// [`check_single_gpu_support`] for status panels drawn every frame: the
+/// probe (a sysfs walk plus several `systemctl` calls) runs at most once per
+/// [`STATUS_TTL`](super::cache::STATUS_TTL). Actions must use the uncached
+/// function so they decide on current state.
+pub fn check_single_gpu_support_cached() -> std::sync::Arc<SingleGpuSupport> {
+    static CACHE: super::cache::TtlCache<SingleGpuSupport> = super::cache::TtlCache::new();
+    CACHE.get_or(super::cache::STATUS_TTL, check_single_gpu_support)
+}
 
 /// Check if the system supports single GPU passthrough
 pub fn check_single_gpu_support() -> SingleGpuSupport {

@@ -232,3 +232,27 @@ fn pci_ids_db_takes_precedence_over_table_and_class_fallback_remains() {
     assert_eq!(vendor, "");
     assert_eq!(device, "NVMe Controller");
 }
+
+#[test]
+fn test_is_valid_pci_address() {
+    for ok in [
+        "0000:00:00.0",
+        "0000:2d:00.1",
+        "0000:e1:00.0",
+        "ABCD:ef:1f.7",
+    ] {
+        assert!(is_valid_pci_address(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "00:02.0",
+        "0000:01:00.8",
+        "0000:01:00.0 ",
+        "0000:01:00.0\"; id; \"",
+        "0000:01:00.0,x-vga=on",
+        "0000:0g:00.0",
+        "../../../x.0",
+    ] {
+        assert!(!is_valid_pci_address(bad), "{bad:?}");
+    }
+}
