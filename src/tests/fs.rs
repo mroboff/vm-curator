@@ -14,3 +14,36 @@ fn test_is_btrfs_root() {
     let _result = is_btrfs(&PathBuf::from("/"));
     // Just verify it doesn't panic
 }
+
+#[test]
+fn write_private_file_is_exclusive_and_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let name = format!("test-{}.sh", std::process::id());
+    let path = write_private_file(&name, "#!/bin/sh\n", 0o700).unwrap();
+    let dir = path.parent().unwrap();
+    assert_eq!(
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(
+        !path.starts_with("/tmp"),
+        "must not live in world-writable /tmp"
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // A symlink planted at the path is replaced, never written through.
+    let victim = dir.join(format!("victim-{}", std::process::id()));
+    std::fs::write(&victim, "untouched").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&victim, &path).unwrap();
+    write_private_file(&name, "new", 0o600).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&victim).unwrap();
+}

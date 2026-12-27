@@ -1253,8 +1253,6 @@ pub enum SystemSetupResult {
 /// ready-to-import Nix module to the user's config dir and open a terminal
 /// that shows it with rebuild instructions — no root, no `/etc` writes.
 pub fn run_system_setup(gpu_driver: &str) -> SystemSetupResult {
-    let script_path = "/tmp/vm-curator-vfio-setup.sh";
-
     let (script_content, needs_root, module_path) = if is_nixos() {
         let module = generate_nixos_vfio_module(gpu_driver, host_iommu_kernel_params());
         let module_path = match nixos_vfio_module_path() {
@@ -1288,15 +1286,18 @@ pub fn run_system_setup(gpu_driver: &str) -> SystemSetupResult {
         (generate_interactive_setup_script(gpu_driver), true, None)
     };
 
-    // Write the script
-    if let Err(e) = fs::write(script_path, &script_content) {
-        return SystemSetupResult::Error(format!("Failed to write setup script: {}", e));
-    }
-
-    // Make it executable
-    if let Err(e) = fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)) {
-        return SystemSetupResult::Error(format!("Failed to make script executable: {}", e));
-    }
+    // Write the script where only this user can touch it. It is about to be
+    // run with sudo, so a fixed name in world-writable /tmp would let another
+    // local user swap it while the password prompt is up.
+    let script_path = match crate::fs::write_private_file("vfio-setup.sh", &script_content, 0o700) {
+        Ok(path) => path,
+        Err(e) => {
+            return SystemSetupResult::Error(format!("Failed to write setup script: {}", e));
+        }
+    };
+    let Some(script_path) = script_path.to_str() else {
+        return SystemSetupResult::Error("Setup script path is not valid UTF-8".to_string());
+    };
 
     if spawn_script_in_terminal(script_path, needs_root) {
         match module_path {

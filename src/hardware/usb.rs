@@ -337,8 +337,6 @@ pub fn generate_udev_rules(devices: &[UsbDevice]) -> String {
 /// Install udev rules for USB passthrough
 /// Uses pkexec (graphical sudo) if available, falls back to sudo
 pub fn install_udev_rules(devices: &[UsbDevice]) -> UdevInstallResult {
-    use std::os::unix::fs::PermissionsExt;
-
     if devices.is_empty() {
         return UdevInstallResult::Error("No devices selected".to_string());
     }
@@ -346,30 +344,15 @@ pub fn install_udev_rules(devices: &[UsbDevice]) -> UdevInstallResult {
     let rules_content = generate_udev_rules(devices);
     let rules_path = "/etc/udev/rules.d/99-vm-curator-usb.rules";
 
-    // Write rules to a temporary file with unique name (pid + timestamp)
-    let temp_path = format!(
-        "/tmp/vm-curator-usb-rules-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-
-    // Create file with restrictive permissions (0600) before writing content
-    let file_result = std::fs::File::create(&temp_path)
-        .and_then(|file| {
-            let mut perms = file.metadata()?.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(&temp_path, perms)?;
-            Ok(())
-        })
-        .and_then(|_| std::fs::write(&temp_path, &rules_content));
-
-    if let Err(e) = file_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return UdevInstallResult::Error(format!("Failed to write temp file: {}", e));
-    }
+    // Write the rules where only this user can touch them (not /tmp): the
+    // file is about to be copied into /etc by root.
+    let temp_path = match crate::fs::write_private_file("usb-rules.tmp", &rules_content, 0o600) {
+        Ok(path) => path,
+        Err(e) => return UdevInstallResult::Error(format!("Failed to write temp file: {}", e)),
+    };
+    let Some(temp_path) = temp_path.to_str().map(str::to_string) else {
+        return UdevInstallResult::Error("Temp file path is not valid UTF-8".to_string());
+    };
 
     // Try pkexec first (graphical sudo prompt), then fall back to sudo
     let install_result = try_pkexec_install(&temp_path, rules_path)

@@ -191,7 +191,10 @@ fn open_qemu_log(vm_path: &Path, invocation: &LaunchInvocation) -> std::io::Resu
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "vm".to_string());
-            let fallback = std::env::temp_dir().join(format!("vm-curator-{name}.log"));
+            // Prefer the private per-user directory over world-writable /tmp.
+            let fallback_dir =
+                crate::fs::private_work_dir().unwrap_or_else(|_| std::env::temp_dir());
+            let fallback = fallback_dir.join(format!("vm-curator-{name}.log"));
             let file = rotate_and_create(&fallback, &fallback.with_extension("log.old"))?;
             (file, fallback)
         }

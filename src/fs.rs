@@ -129,6 +129,53 @@ pub fn setup_vm_directory(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// A directory only this user can write to, for files that are later run or
+/// read with elevated privileges.
+///
+/// World-writable `/tmp` is the wrong place for those: with a predictable
+/// name another local user can pre-create or swap the file between our write
+/// and the `sudo`/`pkexec` that consumes it. `$XDG_RUNTIME_DIR` is a per-user
+/// `0700` tmpfs; the fallback is a `0700` directory under the user's config.
+pub fn private_work_dir() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .or_else(dirs::config_dir)
+        .ok_or_else(|| std::io::Error::other("no runtime or config directory available"))?;
+    let dir = base.join("vm-curator").join("run");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Write `content` to `name` inside [`private_work_dir`] with permission
+/// bits `mode`, replacing any earlier file of that name. The file is created
+/// exclusively (`O_EXCL`), so a symlink planted at the path is never followed.
+pub fn write_private_file(
+    name: &str,
+    content: &str,
+    mode: u32,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = private_work_dir()?.join(name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&path)?;
+    file.write_all(content.as_bytes())?;
+    Ok(path)
+}
+
 #[cfg(test)]
 #[path = "tests/fs.rs"]
 mod tests;
