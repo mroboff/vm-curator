@@ -24,11 +24,7 @@ pub struct LaunchResult {
     pub pid: Option<u32>,
 }
 
-/// Convert a path to a string, returning an error if the path contains invalid UTF-8
-fn path_to_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("Path contains invalid UTF-8: {:?}", path))
-}
+use crate::commands::qemu_img::path_to_str;
 
 /// Launch options for starting a VM
 #[derive(Debug, Clone, Default)]
@@ -1152,12 +1148,31 @@ pub fn save_disk_passthrough(vm: &DiscoveredVm, disks: &[DiskPassthrough]) -> Re
     let script_path = &vm.launch_script;
     let content = std::fs::read_to_string(script_path).context("Failed to read launch.sh")?;
 
+    // The paths are expanded unquoted inside a double-quoted bash string, so
+    // only plain device paths are accepted (udev never puts spaces or shell
+    // metacharacters in /dev names).
+    if let Some(bad) = disks.iter().find(|d| !is_safe_device_path(&d.path)) {
+        anyhow::bail!("Refusing unsafe disk path {:?}", bad.path);
+    }
+
     let content = remove_disk_passthrough_section(&content);
     let section = generate_disk_passthrough_section(disks);
     let new_content = insert_args_section(&content, &section, "$DISK_PASSTHROUGH_ARGS");
 
     std::fs::write(script_path, new_content).context("Failed to write launch.sh")?;
     Ok(())
+}
+
+/// A block-device path that is safe to write into launch.sh: under `/dev/`,
+/// no `..`, and only the characters udev uses in device and by-id names.
+pub(crate) fn is_safe_device_path(path: &str) -> bool {
+    path.strip_prefix("/dev/")
+        .is_some_and(|rest| !rest.is_empty())
+        && !path.split('/').any(|part| part == "..")
+        && path.len() <= 255
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_.:+@=-".contains(c))
 }
 
 /// Load physical disk passthrough configuration from the VM's launch.sh
@@ -1486,6 +1501,27 @@ pub fn save_shared_folders(vm: &DiscoveredVm, folders: &[SharedFolder]) -> Resul
     let script_path = &vm.launch_script;
     let content = std::fs::read_to_string(script_path).context("Failed to read launch.sh")?;
 
+    for folder in folders {
+        if !std::path::Path::new(&folder.host_path).is_absolute()
+            || folder.host_path.chars().any(char::is_control)
+        {
+            anyhow::bail!(
+                "Shared folder path must be absolute and free of control characters: {:?}",
+                folder.host_path
+            );
+        }
+        if folder.mode == ShareMode::NineP
+            && !(folder.mount_tag.chars().count() <= 31
+                && !folder.mount_tag.is_empty()
+                && folder
+                    .mount_tag
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        {
+            anyhow::bail!("Invalid 9p mount tag {:?}", folder.mount_tag);
+        }
+    }
+
     // Remove existing shared folders section if present
     let content = remove_shared_folders_section(&content);
 
@@ -1601,9 +1637,13 @@ fn generate_shared_folders_section(
         }
 
         let id = format!("fsdev{}", i);
+        // QEMU splits -fsdev on commas; a literal comma is written `,,`.
+        // Unescaped, a directory named `x,security_model=none` would change
+        // how the share is exported.
         let fsdev_arg = format!(
             "local,id={},path={},security_model=mapped-xattr",
-            id, folder.host_path
+            id,
+            crate::vm::create::qemu_opt_escape(&folder.host_path)
         );
         let device_arg = format!(
             "{},fsdev={},mount_tag={}",
@@ -1935,7 +1975,8 @@ fn extract_path_value(s: &str) -> Option<String> {
             .or_else(|| rest.find(",readonly="))
             .or_else(|| rest.find([',', '"']))
             .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+        // `,,` is QEMU's escape for a literal comma in the path.
+        Some(rest[..end].replace(",,", ","))
     }
 }
 
@@ -2064,6 +2105,13 @@ pub fn save_pci_passthrough(
     vm: &DiscoveredVm,
     devices: &[crate::hardware::PciDevice],
 ) -> Result<()> {
+    if let Some(bad) = devices
+        .iter()
+        .find(|d| !crate::hardware::is_valid_pci_address(&d.address))
+    {
+        anyhow::bail!("Refusing malformed PCI address {:?}", bad.address);
+    }
+
     let content =
         std::fs::read_to_string(&vm.launch_script).context("Failed to read launch script")?;
 

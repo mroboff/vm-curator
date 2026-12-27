@@ -881,6 +881,20 @@ pub fn find_gpu_audio_pair(gpu: &PciDevice, all_devices: &[PciDevice]) -> Option
     None
 }
 
+/// True for a full PCI address as sysfs prints it (`0000:01:00.0`). Addresses
+/// are read back out of launch.sh and written into scripts that run as root,
+/// so anything else is refused rather than quoted.
+pub fn is_valid_pci_address(addr: &str) -> bool {
+    let b = addr.as_bytes();
+    b.len() == 12
+        && b.iter().enumerate().all(|(i, &c)| match i {
+            4 | 7 => c == b':',
+            10 => c == b'.',
+            11 => (b'0'..=b'7').contains(&c),
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 /// Generate QEMU arguments for PCI passthrough
 pub fn generate_passthrough_args(devices: &[PciDevice]) -> Vec<String> {
     let mut args = Vec::new();

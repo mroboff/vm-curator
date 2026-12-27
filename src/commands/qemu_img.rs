@@ -42,9 +42,19 @@ impl QemuImgRunner for SystemQemuImgRunner {
 }
 
 /// Convert a path to a string, returning an error if the path contains invalid UTF-8
-fn path_to_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("Path contains invalid UTF-8: {:?}", path))
+/// A path as a `qemu-img` argument. Besides requiring UTF-8, this refuses
+/// relative names that `qemu-img` would not read as a plain file: a leading
+/// `-` is taken as an option, and a `:` before the first `/` selects a
+/// protocol driver (`nbd:`, `json:`, `fat:` ...) instead of a local file.
+pub(crate) fn path_to_str(path: &Path) -> Result<&str> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Path contains invalid UTF-8: {:?}", path))?;
+    let first = s.split('/').next().unwrap_or("");
+    if s.is_empty() || first.starts_with('-') || first.contains(':') {
+        bail!("Refusing ambiguous disk path {:?}; use an absolute path", s);
+    }
+    Ok(s)
 }
 
 /// Create a new qcow2 disk image
@@ -487,6 +497,29 @@ mod tests {
         assert_eq!(info.format, "raw");
         assert_eq!(info.virtual_size, 2 * BYTES_PER_GIB);
         assert!(resize_disk(&disk, 1).is_err());
+    }
+
+    #[test]
+    fn path_to_str_refuses_option_and_protocol_lookalikes() {
+        for bad in [
+            "-o",
+            "--help",
+            "nbd:localhost:10809",
+            "json:{}",
+            "fat:rw:dir",
+            "",
+        ] {
+            assert!(path_to_str(Path::new(bad)).is_err(), "{bad:?}");
+        }
+        for ok in [
+            "/tmp/a:b.qcow2",
+            "/tmp/-x.qcow2",
+            "disk.qcow2",
+            "./nbd:x",
+            "dir/a:b",
+        ] {
+            assert!(path_to_str(Path::new(ok)).is_ok(), "{ok:?}");
+        }
     }
 
     #[test]

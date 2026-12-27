@@ -54,10 +54,7 @@ struct QemuSnapshot {
 }
 
 /// Convert a path to a string, returning an error if the path contains invalid UTF-8
-fn path_to_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("Path contains invalid UTF-8: {:?}", path))
-}
+use crate::commands::qemu_img::path_to_str;
 
 /// Validate and sanitize a snapshot name
 /// Returns the sanitized name or an error if the name is invalid

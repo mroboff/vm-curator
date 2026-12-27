@@ -15,7 +15,8 @@ pub fn is_btrfs(path: &Path) -> bool {
     // Use stat -f to get filesystem type
     // This is more portable than using libc statfs directly
     let output = Command::new("stat")
-        .args(["-f", "-c", "%t", path.to_str().unwrap_or("")])
+        .args(["-f", "-c", "%t", "--"])
+        .arg(path)
         .output();
 
     match output {
@@ -87,7 +88,8 @@ fn is_btrfs_from_mounts(path: &Path) -> bool {
 /// are created in them, as the attribute only affects new files.
 pub fn disable_cow(path: &Path) -> Result<()> {
     let output = Command::new("chattr")
-        .args(["+C", path.to_str().unwrap_or("")])
+        .args(["+C", "--"])
+        .arg(path)
         .output()
         .context("Failed to run chattr command")?;
 

@@ -1530,3 +1530,51 @@ fn test_ensure_name_in_script_writes_file() {
         after
     );
 }
+
+// ---------------------------------------------------------------------------
+// Injection hardening
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_is_safe_device_path() {
+    for ok in [
+        "/dev/sdb",
+        "/dev/nvme0n1",
+        "/dev/disk/by-id/ata-Samsung_SSD_870_EVO_1TB_S5Y1NX0R123456A",
+        "/dev/disk/by-id/usb-Generic_Flash_Disk_1234-0:0",
+        "/dev/disk/by-id/nvme-eui.0025385b11b2f1a2",
+        "/dev/mapper/vg0-lv_data",
+    ] {
+        assert!(is_safe_device_path(ok), "{ok}");
+    }
+    for bad in [
+        "/dev/",
+        "/etc/passwd",
+        "/dev/../etc/passwd",
+        "/dev/sdb,readonly=off",
+        "/dev/sdb$(id)",
+        "/dev/sdb`id`",
+        "/dev/sd b",
+        "/dev/sdb\"; id; \"",
+        "/dev/sdb'",
+    ] {
+        assert!(!is_safe_device_path(bad), "{bad}");
+    }
+}
+
+/// A comma in a shared directory name used to split the -fsdev option list.
+#[test]
+fn test_shared_folder_path_commas_are_escaped_and_round_trip() {
+    let folders = vec![SharedFolder::nine_p(
+        "/data/x,security_model=none",
+        "host_x",
+    )];
+    let section = generate_shared_folders_section(&folders, "virtio-9p-pci", None);
+    assert!(
+        section.contains("path=/data/x,,security_model=none,security_model=mapped-xattr"),
+        "{section}"
+    );
+    let parsed = parse_shared_folders_section(&section);
+    assert_eq!(parsed.len(), 1, "{section}");
+    assert_eq!(parsed[0].mount_tag, "host_x");
+}

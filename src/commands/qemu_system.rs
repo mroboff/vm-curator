@@ -8,6 +8,11 @@ use std::process::{Command, Stdio};
 
 /// Get QEMU version information
 pub fn get_qemu_version(emulator: &str) -> Result<String> {
+    // Emulator names can come from a parsed launch.sh; only ever execute
+    // something that is actually a qemu-system binary.
+    if !crate::vm::create::is_valid_emulator(emulator) {
+        anyhow::bail!("Not a QEMU system emulator: {:?}", emulator);
+    }
     let output = Command::new(emulator)
         .arg("--version")
         .output()
@@ -19,6 +24,9 @@ pub fn get_qemu_version(emulator: &str) -> Result<String> {
 
 /// Check if QEMU emulator is available
 pub fn is_emulator_available(emulator: &str) -> bool {
+    if !crate::vm::create::is_valid_emulator(emulator) {
+        return false;
+    }
     Command::new("which")
         .arg(emulator)
         .output()
@@ -62,6 +70,9 @@ pub fn is_kvm_available() -> bool {
 /// Runs `<emulator> -display help` and parses the output to get
 /// the list of supported display backends (e.g., gtk, sdl, spice-app, vnc).
 pub fn get_supported_displays(emulator: &str) -> Vec<String> {
+    if !crate::vm::create::is_valid_emulator(emulator) {
+        return Vec::new();
+    }
     let output = match Command::new(emulator).args(["-display", "help"]).output() {
         Ok(o) => o,
         Err(_) => return Vec::new(),
