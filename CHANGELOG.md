@@ -1,6 +1,7 @@
 # Changelog
 
-**Unreleased**
+**v1.5.1**
+- A bug-fix, hardening and performance release. No new features; upgrading is recommended for everyone on v1.5.0.
 - The fixes below come from a code audit of v1.5.0 by [@frankrukatlx102-wq](https://github.com/frankrukatlx102-wq) (#117) — thank you.
 - **Fix Network Settings changes being silently discarded** (#119): after adding port forwards, the cursor sat on the Port Forwards row, where Enter reopens the editor instead of applying — so the only way out was Esc, which threw the changes away. `s` now saves from any row, the help line says what Enter does on the current row, and Esc with unsaved changes asks once before discarding.
 - **Fix PCI/GPU passthrough failing with "Could not open '/dev/vfio/N': Permission denied"** (#116): the launch script bound devices to `vfio-pci` as root but then started QEMU as your user, which has no access to the IOMMU group nodes. The same elevated step now hands those nodes to the launching user and lifts the locked-memory limit VFIO needs to pin guest RAM — still a single auth prompt, also when the device was already bound at boot. The grant disappears when the device is unbound. Existing VMs pick this up when you re-save their PCI Passthrough selection.
