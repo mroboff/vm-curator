@@ -730,6 +730,29 @@ fn extra_disk_interface(interface: &str) -> &str {
     }
 }
 
+/// Interface and `index=` for the `n`th extra disk (0-based).
+///
+/// The generated script's install and `--cdrom` modes attach the ISO as
+/// `-drive ...,media=cdrom,index=1`, which is IDE unit 1. An extra IDE disk
+/// on that unit makes QEMU refuse to start ("drive with bus=0, unit=1
+/// (index=1) exists"), so IDE extras start at unit 2. The i440fx IDE
+/// controller only has units 0-3; disks beyond that fall back to virtio
+/// rather than producing a script that cannot launch.
+fn extra_disk_slot(interface: &str, n: usize) -> (&str, usize) {
+    const IDE_CDROM_UNIT: usize = 1;
+    const IDE_LAST_UNIT: usize = 3;
+    if interface == "ide" {
+        let unit = n + IDE_CDROM_UNIT + 1;
+        if unit <= IDE_LAST_UNIT {
+            ("ide", unit)
+        } else {
+            ("virtio", n + 1)
+        }
+    } else {
+        (interface, n + 1)
+    }
+}
+
 /// Build the managed section that attaches disks after the first one.
 fn extra_disks_section(disks: &[(String, DiskImageFormat)], interface: &str) -> String {
     if disks.is_empty() {
@@ -741,13 +764,14 @@ fn extra_disks_section(disks: &[(String, DiskImageFormat)], interface: &str) -> 
     section.push('\n');
     section.push_str("EXTRA_DISKS_ARGS=(\n");
     for (i, (filename, format)) in disks.iter().enumerate() {
+        let (interface, index) = extra_disk_slot(interface, i);
         section.push_str("    -drive\n");
         section.push_str(&format!(
             "    file=\"$VM_DIR\"/{},format={},if={},index={},media=disk\n",
             crate::vm::create::shell_escape(filename),
             format.as_str(),
             interface,
-            i + 1
+            index
         ));
     }
     section.push_str(")\n");

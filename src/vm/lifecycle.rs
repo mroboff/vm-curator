@@ -677,7 +677,14 @@ pub fn reset_vm(vm: &DiscoveredVm) -> Result<()> {
         }
 
         let temp_path = reset_temp_path(disk_path)?;
-        let backing_str = path_to_str(&backing_path)?;
+        // Keep a relative backing reference relative: qemu-img resolves it
+        // against the new overlay's directory (the same one), and writing
+        // the absolute path would stop the VM folder from being relocatable.
+        let backing_str = if Path::new(backing).is_absolute() {
+            path_to_str(&backing_path)?
+        } else {
+            backing.as_str()
+        };
         let temp_str = path_to_str(&temp_path)?;
         let backing_format = info.backing_format.as_deref().unwrap_or("qcow2");
 

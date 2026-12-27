@@ -454,3 +454,23 @@ fn test_execute_import_preserves_raw_img_disk_format() -> Result<()> {
     assert!(launch_script.contains("format=raw,if=ide,index=0,media=disk"));
     Ok(())
 }
+
+#[test]
+fn test_extra_ide_disks_leave_cdrom_unit_free() {
+    // Install / --cdrom modes attach the ISO at IDE index=1; an extra IDE
+    // disk there makes QEMU refuse to start.
+    let disks = vec![
+        ("a-disk2.qcow2".to_string(), DiskImageFormat::Qcow2),
+        ("a-disk3.qcow2".to_string(), DiskImageFormat::Qcow2),
+        ("a-disk4.qcow2".to_string(), DiskImageFormat::Qcow2),
+    ];
+    let section = extra_disks_section(&disks, "ide");
+    assert!(!section.contains("if=ide,index=1,"));
+    assert!(section.contains("a-disk2.qcow2,format=qcow2,if=ide,index=2,"));
+    assert!(section.contains("a-disk3.qcow2,format=qcow2,if=ide,index=3,"));
+    // No IDE unit left: fall back to virtio instead of an unlaunchable script.
+    assert!(section.contains("a-disk4.qcow2,format=qcow2,if=virtio,index=3,"));
+
+    let section = extra_disks_section(&disks[..1], "virtio");
+    assert!(section.contains("if=virtio,index=1,"));
+}
