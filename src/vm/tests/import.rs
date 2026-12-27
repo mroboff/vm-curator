@@ -478,3 +478,37 @@ fn test_extra_ide_disks_leave_cdrom_unit_free() {
     let section = extra_disks_section(&disks[..1], "virtio");
     assert!(section.contains("if=virtio,index=1,"));
 }
+
+/// A libvirt config can name a block device or directory as a disk. Importing
+/// with "copy" would image the whole device; "move" would rename the node.
+#[test]
+fn test_execute_import_rejects_non_regular_disks() -> Result<()> {
+    let library = tempfile::tempdir()?;
+    let source_dir = tempfile::tempdir()?;
+    for not_a_file in [PathBuf::from("/dev/null"), source_dir.path().to_path_buf()] {
+        let vm = ImportableVm {
+            name: "Block".to_string(),
+            config_path: PathBuf::from("/nonexistent/block.xml"),
+            source: ImportSource::Libvirt,
+            qemu_config: WizardQemuConfig::default(),
+            disk_paths: vec![not_a_file.clone()],
+            detected_os_profile: None,
+            import_notes: Vec::new(),
+            disks_readable: vec![true],
+        };
+        let error = execute_import(
+            library.path(),
+            &vm,
+            "Block",
+            "block",
+            ImportDiskAction::Copy,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular disk image"),
+            "{not_a_file:?}: {error}"
+        );
+        assert!(!library.path().join("block").exists());
+    }
+    Ok(())
+}

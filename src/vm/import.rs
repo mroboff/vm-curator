@@ -815,6 +815,24 @@ pub fn execute_import(
         );
     }
 
+    // Only regular image files can be imported. A config may name a block
+    // device (`<disk type='block'>`), a directory or a FIFO: "copy" would then
+    // image an entire physical disk into the library and "move" would rename
+    // the device node itself. Checked before anything is created.
+    for disk_path in vm.disk_paths.iter().filter(|p| p.exists()) {
+        let is_file = fs::metadata(disk_path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            bail!(
+                "{} is not a regular disk image file (block devices and \
+                 directories cannot be imported). Create the VM with the \
+                 creation wizard's physical-disk option instead.",
+                disk_path.display()
+            );
+        }
+    }
+
     let vm_dir = create_vm_directory(library_path, folder_name)?;
 
     // Handle each disk. Name disks by import order, not by their index in the
