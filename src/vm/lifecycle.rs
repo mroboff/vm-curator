@@ -1953,6 +1953,55 @@ fn extract_simple_value(s: &str, prefix: &str) -> Option<String> {
 const PCI_MARKER_START: &str = "# >>> PCI Passthrough (managed by vm-curator) >>>";
 const PCI_MARKER_END: &str = "# <<< PCI Passthrough <<<";
 
+/// Bash helpers shared by both generated PCI passthrough sections (issue #116).
+///
+/// Binding a device to `vfio-pci` is done as root, but QEMU then runs as the
+/// invoking user, and two things stop it from using the device:
+///
+/// * `/dev/vfio/<iommu group>` is created `root:root 0600`, so QEMU fails with
+///   "Could not open '/dev/vfio/N': Permission denied";
+/// * VFIO pins all guest RAM, which the kernel charges against
+///   `RLIMIT_MEMLOCK` (8 MiB by default) for a process without
+///   `CAP_IPC_LOCK`, giving "VFIO_MAP_DMA failed: Cannot allocate memory".
+///
+/// `_vfio_access_cmds` prints commands for the elevated shell that hand the
+/// group nodes to this user and lift the memlock limit of the launch shell
+/// (QEMU inherits it). The group node disappears when the device is unbound,
+/// so the grant does not outlive the VM. `_vfio_access_ok` reports whether
+/// any of that is needed, so a host that already grants access (udev rule
+/// plus limits.conf, or running as root) gets no extra auth prompt.
+pub(crate) const VFIO_ACCESS_HELPERS: &str = r#"_vfio_groups() {
+    local dev group seen=" "
+    for dev in "${PCI_DEVICES[@]}"; do
+        group=$(basename "$(readlink "/sys/bus/pci/devices/$dev/iommu_group" 2>/dev/null)" 2>/dev/null)
+        [[ -z "$group" || "$seen" == *" $group "* ]] && continue
+        seen+="$group "
+        echo "$group"
+    done
+}
+_vfio_access_ok() {
+    [[ $EUID -eq 0 ]] && return 0
+    local group
+    for group in $(_vfio_groups); do
+        [[ -r "/dev/vfio/$group" && -w "/dev/vfio/$group" ]] || return 1
+    done
+    [[ "$(ulimit -l)" == "unlimited" ]]
+}
+_vfio_access_cmds() {
+    [[ $EUID -eq 0 ]] && return 0
+    local group node cmds=""
+    for group in $(_vfio_groups); do
+        node="/dev/vfio/$group"
+        cmds+="i=0; while [ ! -e '$node' ] && [ \$i -lt 50 ]; do sleep 0.1; i=\$((i+1)); done; "
+        cmds+="chown '$(id -u)' '$node' || echo 'Warning: could not give this user access to $node'; "
+    done
+    if [[ "$(ulimit -l)" != "unlimited" ]]; then
+        cmds+="prlimit --pid $$ --memlock=unlimited:unlimited || echo 'Warning: could not raise the locked-memory limit (VFIO may fail to map guest RAM)'; "
+    fi
+    printf '%s' "$cmds"
+}
+"#;
+
 /// Load PCI passthrough configuration from the VM's launch.sh
 /// Returns a vector of individual QEMU args (e.g., ["-device", "vfio-pci,host=..."])
 pub fn load_pci_passthrough(vm: &DiscoveredVm) -> Vec<String> {
@@ -2063,13 +2112,17 @@ pub fn save_pci_passthrough(
     section.push_str(")\n");
     section.push_str("declare -A PCI_ORIG_DRIVERS\n\n");
 
-    section.push_str(r#"_pci_elevated() {
+    section.push_str(
+        r#"_pci_elevated() {
     if [[ $EUID -eq 0 ]]; then sh -c "$1"
     elif command -v pkexec >/dev/null 2>&1; then pkexec sh -c "$1"
     elif command -v sudo >/dev/null 2>&1; then sudo sh -c "$1"
     else echo "Error: root required to bind PCI devices"; return 1; fi
 }
-bind_vfio() {
+"#,
+    );
+    section.push_str(VFIO_ACCESS_HELPERS);
+    section.push_str(r#"bind_vfio() {
     local bind_cmds=""
     for dev in "${PCI_DEVICES[@]}"; do
         local dev_path="/sys/bus/pci/devices/$dev"
@@ -2084,7 +2137,10 @@ bind_vfio() {
         bind_cmds+="echo 'vfio-pci' > '$dev_path/driver_override'; "
         bind_cmds+="echo '$dev' > /sys/bus/pci/drivers_probe; "
     done
-    [[ -n "$bind_cmds" ]] && { echo "Binding PCI devices to vfio-pci..."; _pci_elevated "$bind_cmds" || return 1; }
+    # Also let this (non-root) user open the bound devices — issue #116.
+    local access_cmds=""
+    if [[ -n "$bind_cmds" ]] || ! _vfio_access_ok; then access_cmds=$(_vfio_access_cmds); fi
+    [[ -n "$bind_cmds$access_cmds" ]] && { echo "Binding PCI devices to vfio-pci..."; _pci_elevated "$bind_cmds$access_cmds" || return 1; }
     sleep 0.5
 }
 restore_pci() {

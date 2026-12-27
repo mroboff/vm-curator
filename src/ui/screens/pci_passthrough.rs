@@ -863,6 +863,7 @@ fi
     // rebinds the device straight to vfio-pci.
     // The commands are still concatenated into ONE elevated invocation so there
     // is only a single auth prompt.
+    section.push_str(crate::vm::lifecycle::VFIO_ACCESS_HELPERS);
     section.push_str(r#"bind_vfio() {
     local bind_cmds=""
     local need_bind=0
@@ -917,9 +918,20 @@ fi
         fi
         bind_cmds+="echo '$dev' > /sys/bus/pci/drivers_probe 2>/dev/null; "
     done
-    if (( need_bind )); then
-        _pci_log "Binding PCI devices to vfio-pci (root required — expect one auth prompt)..."
-        _pci_elevated "$bind_cmds" 2>&1 | tee -a "$PCI_LOG"
+    # QEMU runs as this user, not root: it also needs access to the devices'
+    # /dev/vfio group nodes and an unlimited locked-memory limit (issue #116).
+    # Both are granted in the same elevated call, so there is still one prompt.
+    local access_cmds=""
+    if (( need_bind )) || ! _vfio_access_ok; then
+        access_cmds=$(_vfio_access_cmds)
+    fi
+    if (( need_bind )) || [[ -n "$access_cmds" ]]; then
+        if (( need_bind )); then
+            _pci_log "Binding PCI devices to vfio-pci (root required — expect one auth prompt)..."
+        else
+            _pci_log "Granting this user access to the VFIO devices (root required — expect one auth prompt)..."
+        fi
+        _pci_elevated "$bind_cmds$access_cmds" 2>&1 | tee -a "$PCI_LOG"
         if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
             _pci_log "ERROR: elevated bind step failed — see $PCI_LOG"
             return 1
@@ -938,8 +950,9 @@ fi
                 return 1
             fi
         done
-        _pci_log "All PCI devices bound to vfio-pci."
+        (( need_bind )) && _pci_log "All PCI devices bound to vfio-pci."
     fi
+    return 0
 }
 "#,
     );
