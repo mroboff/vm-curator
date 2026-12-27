@@ -340,6 +340,9 @@ fn handle_main_menu_click(app: &mut App, click_x: u16, click_y: u16) -> Result<(
             ) {
                 // If clicking on already-selected VM, show launch confirmation
                 if visual_idx == app.selected_vm && app.selected_vm().is_some() {
+                    // A plain launch: drop any boot mode left over from a
+                    // cancelled Boot Options launch.
+                    app.boot_mode = BootMode::Normal;
                     app.push_screen(Screen::Confirm(ConfirmAction::LaunchVm));
                 } else {
                     // Otherwise, just select the VM
@@ -439,7 +442,7 @@ fn execute_confirm_action(app: &mut App, action: ConfirmAction) -> Result<()> {
                 if app.running_vms.contains_key(&vm.id) {
                     app.set_status(format!("{} is already running", vm.display_name()));
                 } else {
-                    let options = app.get_launch_options();
+                    let options = app.take_launch_options();
                     let result = launch_vm_with_error_check(&vm, &options);
 
                     if result.success {
@@ -839,6 +842,9 @@ fn handle_main_menu(app: &mut App, key: KeyEvent) -> Result<()> {
         }
         KeyCode::Enter => {
             if app.selected_vm().is_some() {
+                // A plain launch: drop any boot mode left over from a
+                // cancelled Boot Options launch or the wizard's install boot.
+                app.boot_mode = BootMode::Normal;
                 if app.config.confirm_before_launch {
                     app.push_screen(Screen::Confirm(ConfirmAction::LaunchVm));
                 } else {
@@ -3594,5 +3600,17 @@ mod tests {
         assert!(app.selected_pci_devices.is_empty());
 
         assert_eq!(screens::pci_passthrough::first_relevant_index(&app), 1);
+    }
+
+    /// The Boot Options choice leaked into later launches: after an install
+    /// boot (or a cancelled one), Enter on the main menu booted the installer
+    /// again instead of the disk.
+    #[test]
+    fn boot_mode_is_one_shot() {
+        let (_dir, mut app) = test_app();
+        app.boot_mode = BootMode::Install;
+        assert_eq!(app.take_launch_options().boot_mode, BootMode::Install);
+        assert_eq!(app.boot_mode, BootMode::Normal);
+        assert_eq!(app.take_launch_options().boot_mode, BootMode::Normal);
     }
 }

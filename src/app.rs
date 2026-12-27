@@ -1135,10 +1135,12 @@ impl App {
         }
     }
 
-    /// Get launch options based on current state
-    pub fn get_launch_options(&self) -> LaunchOptions {
+    /// Launch options for the launch about to happen. The boot mode is a
+    /// one-shot choice made on the Boot Options screen: it is consumed here,
+    /// so a later plain launch cannot silently reuse "Install" or an ISO.
+    pub fn take_launch_options(&mut self) -> LaunchOptions {
         LaunchOptions {
-            boot_mode: self.boot_mode.clone(),
+            boot_mode: std::mem::take(&mut self.boot_mode),
             extra_args: Vec::new(),
             usb_devices: Vec::new(),
             window_size: self.config.default_window_size,

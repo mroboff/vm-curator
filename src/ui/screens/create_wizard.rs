@@ -3719,8 +3719,8 @@ fn handle_step_confirm(app: &mut App, key: KeyEvent) -> Result<()> {
 
 /// Launch a newly created VM
 fn launch_created_vm(app: &mut App) -> Result<()> {
+    let options = app.take_launch_options();
     if let Some(vm) = app.selected_vm() {
-        let options = app.get_launch_options();
         crate::vm::launch_vm_sync(vm, &options)?;
     }
     Ok(())
