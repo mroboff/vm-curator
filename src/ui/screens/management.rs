@@ -29,7 +29,7 @@ pub enum MenuAction {
     MultiGpuPassthrough,
     SingleGpuPassthrough,
     ChangeDisplay,
-    Toggle3dAccel,
+    Graphics(crate::vm::graphics::Change),
     EditNotes,
     RenameVm,
     ResizeStorage,
@@ -96,12 +96,14 @@ pub fn get_menu_items(vm: &DiscoveredVm, config: &Config) -> Vec<MenuItem> {
         });
     }
 
-    let gl_desc: &'static str = if vm.config.has_gl_acceleration() {
-        "Currently ON - toggle off"
+    use crate::vm::graphics::{inspect, Change, Graphics};
+    let parsed = if vm.config.raw_script.is_empty() && vm.config.has_gl_acceleration() {
+        Ok(Graphics::OpenGl)
     } else {
-        "Currently OFF - toggle on"
+        inspect(&vm.config.raw_script)
     };
-
+    let custom = parsed.is_err();
+    let graphics = parsed.unwrap_or_default();
     items.extend([
         MenuItem {
             name: "Change Display",
@@ -109,10 +111,47 @@ pub fn get_menu_items(vm: &DiscoveredVm, config: &Config) -> Vec<MenuItem> {
             action: MenuAction::ChangeDisplay,
         },
         MenuItem {
-            name: "3D Acceleration (non-pass-through)",
-            description: gl_desc,
-            action: MenuAction::Toggle3dAccel,
+            name: "3D Acceleration (OpenGL)",
+            description: if custom {
+                "Custom script - edit manually"
+            } else if graphics.enabled() {
+                "ON - disable all acceleration"
+            } else {
+                "OFF - enable VirtIO GL"
+            },
+            action: MenuAction::Graphics(Change::OpenGl),
         },
+        MenuItem {
+            name: "Memory Blobs",
+            description: if custom {
+                "Custom script - edit manually"
+            } else if graphics.blobs() {
+                "ON - disable blobs and Venus"
+            } else {
+                "OFF - enable with OpenGL"
+            },
+            action: MenuAction::Graphics(Change::Blobs),
+        },
+        MenuItem {
+            name: "Vulkan (Venus)",
+            description: if custom {
+                "Custom script - edit manually"
+            } else if graphics.venus() {
+                "ON - disable Venus only"
+            } else {
+                "OFF - enable with OpenGL and blobs"
+            },
+            action: MenuAction::Graphics(Change::Venus),
+        },
+    ]);
+    if let Some(size) = graphics.hostmem() {
+        items.push(MenuItem {
+            name: "Host Memory Window (Enter to cycle)",
+            description: size,
+            action: MenuAction::Graphics(Change::Resize(1)),
+        });
+    }
+    items.extend([
         MenuItem {
             name: "Edit Notes",
             description: "Add or edit personal notes for this VM",

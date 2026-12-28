@@ -2031,6 +2031,9 @@ enum QemuField {
     Display,
     Kvm,
     GlAccel,
+    Blobs,
+    Venus,
+    Hostmem,
     Uefi,
     Tpm,
     UsbTablet,
@@ -2053,15 +2056,18 @@ impl QemuField {
             10 => Self::Display,
             11 => Self::Kvm,
             12 => Self::GlAccel,
-            13 => Self::Uefi,
-            14 => Self::Tpm,
-            15 => Self::UsbTablet,
+            13 => Self::Blobs,
+            14 => Self::Venus,
+            15 => Self::Hostmem,
+            16 => Self::Uefi,
+            17 => Self::Tpm,
+            18 => Self::UsbTablet,
             _ => Self::RtcLocal,
         }
     }
 
     fn count() -> usize {
-        17
+        20
     }
 
     /// Whether this field is currently rendered in step 4. Mirrors the
@@ -2072,6 +2078,7 @@ impl QemuField {
         use QemuField::*;
         let net_on = config.network_model != "none";
         match self {
+            Hostmem => config.graphics.hostmem().is_some(),
             NetBackend | MacAddress => net_on,
             BridgeName => net_on && config.network_backend == "bridge",
             PortForwards => {
@@ -2360,21 +2367,41 @@ fn render_step_configure_qemu(app: &App, frame: &mut Frame, area: Rect) {
     // 3D/GL acceleration toggle
     let gl_selected = focus == 12;
     lines.push(render_toggle_line(
-        "3D Accel:",
-        config.gl_acceleration,
+        "OpenGL:",
+        config.graphics.enabled(),
         gl_selected,
     ));
 
+    lines.push(render_toggle_line(
+        "Mem blobs:",
+        config.graphics.blobs(),
+        focus == 13,
+    ));
+    lines.push(render_toggle_line(
+        "Vulkan:",
+        config.graphics.venus(),
+        focus == 14,
+    ));
+    if let Some(size) = config.graphics.hostmem() {
+        lines.push(render_field_line(
+            "Host memory:",
+            size,
+            focus == 15,
+            false,
+            "←/→",
+        ));
+    }
+
     // UEFI toggle
-    let uefi_selected = focus == 13;
+    let uefi_selected = focus == 16;
     lines.push(render_toggle_line("UEFI Boot:", config.uefi, uefi_selected));
 
     // TPM toggle
-    let tpm_selected = focus == 14;
+    let tpm_selected = focus == 17;
     lines.push(render_toggle_line("TPM 2.0:", config.tpm, tpm_selected));
 
     // USB Tablet toggle
-    let usb_selected = focus == 15;
+    let usb_selected = focus == 18;
     lines.push(render_toggle_line(
         "USB Tablet:",
         config.usb_tablet,
@@ -2382,14 +2409,21 @@ fn render_step_configure_qemu(app: &App, frame: &mut Frame, area: Rect) {
     ));
 
     // RTC Local toggle
-    let rtc_selected = focus == 16;
+    let rtc_selected = focus == 19;
     lines.push(render_toggle_line(
         "RTC Local:",
         config.rtc_localtime,
         rtc_selected,
     ));
 
-    let settings = Paragraph::new(lines);
+    // Keep the focused row visible even on short terminals.
+    let visible_before = (0..focus)
+        .filter(|&i| QemuField::from_index(i).is_visible(config))
+        .count();
+    // The features group starts with a blank line and a heading.
+    let selected = visible_before + if focus >= 11 { 2 } else { 0 };
+    let scroll = (selected as u16 + 1).saturating_sub(left_chunks[1].height);
+    let settings = Paragraph::new(lines).scroll((scroll, 0));
     frame.render_widget(settings, left_chunks[1]);
 
     // Help text
@@ -2642,6 +2676,9 @@ fn get_field_notes(app: &App, focus: usize) -> String {
             Best for: Linux guests, Android x86\n\
             Not for: Windows (no virtio 3D), retro OSes"
             .to_string(),
+        QemuField::Blobs => "Host memory blobs for VirtIO GL. Enables OpenGL. Disabling blobs also disables Venus. Requires Linux 6.13+ on the host.".into(),
+        QemuField::Venus => "Vulkan via Venus. Enables VirtIO GL and memory blobs. Use only with trusted guests. Requires host Vulkan, Linux 6.13+ and virglrenderer 1.0+. The guest needs the Mesa Venus driver.".into(),
+        QemuField::Hostmem => "VirtIO GPU host memory window. Use left/right to choose 256M to 16G (default 8G). This is separate from guest RAM.".into(),
         QemuField::Uefi => format!(
             "UEFI boot mode for {}.\n\n\
             Modern boot firmware (vs legacy BIOS).\n\n\
@@ -2896,17 +2933,22 @@ fn handle_step_configure_qemu(app: &mut App, key: KeyEvent) -> Result<()> {
                 let field = QemuField::from_index(state.field_focus);
                 match field {
                     QemuField::Kvm => state.qemu_config.enable_kvm = !state.qemu_config.enable_kvm,
-                    QemuField::GlAccel => {
-                        state.qemu_config.gl_acceleration = !state.qemu_config.gl_acceleration;
-                        // Enabling GL acceleration requires virtio VGA and works best with SDL
-                        if state.qemu_config.gl_acceleration {
-                            if state.qemu_config.vga != "virtio" {
-                                state.qemu_config.vga = "virtio".to_string();
-                            }
-                            // SDL has better performance for 3D acceleration than GTK
-                            if state.qemu_config.display == "gtk" {
-                                state.qemu_config.display = "sdl".to_string();
-                            }
+                    QemuField::GlAccel | QemuField::Blobs | QemuField::Venus => {
+                        use crate::vm::graphics::Change;
+                        let change = match field {
+                            QemuField::GlAccel => Change::OpenGl,
+                            QemuField::Blobs => Change::Blobs,
+                            _ => Change::Venus,
+                        };
+                        let displays = app
+                            .display_capabilities
+                            .get(&state.qemu_config.emulator)
+                            .map(Vec::as_slice);
+                        if let Err(err) = state
+                            .qemu_config
+                            .change_graphics_with_displays(change, displays)
+                        {
+                            app.set_status(err.to_string());
                         }
                     }
                     QemuField::Uefi => state.qemu_config.uefi = !state.qemu_config.uefi,
@@ -3312,9 +3354,7 @@ fn handle_qemu_field_change(app: &mut App, delta: i32) {
             state.qemu_config.cpu_cores =
                 (state.qemu_config.cpu_cores as i32 + delta).clamp(1, 256) as u32;
         }
-        QemuField::Vga => {
-            cycle_option(&mut state.qemu_config.vga, VGA_OPTIONS, delta);
-        }
+        QemuField::Vga => cycle_vga(&mut state.qemu_config, delta),
         QemuField::Audio => {
             cycle_audio(&mut state.qemu_config.audio, delta);
         }
@@ -3359,12 +3399,16 @@ fn handle_qemu_field_change(app: &mut App, delta: i32) {
             // Use dynamic options from detected capabilities
             let display_strs: Vec<&str> =
                 dynamic_display_options.iter().map(|s| s.as_str()).collect();
-            if !display_strs.is_empty() {
-                cycle_option(&mut state.qemu_config.display, &display_strs, delta);
+            let options = if display_strs.is_empty() {
+                DISPLAY_OPTIONS
             } else {
-                cycle_option(&mut state.qemu_config.display, DISPLAY_OPTIONS, delta);
-            }
+                &display_strs
+            };
+            cycle_display(&mut state.qemu_config, options, delta);
         }
+        QemuField::Hostmem => state
+            .qemu_config
+            .change_graphics(crate::vm::graphics::Change::Resize(delta)),
         // Toggles use space, not left/right
         _ => {}
     }
@@ -3376,6 +3420,21 @@ fn handle_qemu_field_change(app: &mut App, delta: i32) {
     // future rule that hides a sibling could.) Issue #31.
     let new_focus = snap_focus_to_visible(state.field_focus, &state.qemu_config);
     state.field_focus = new_focus;
+}
+
+fn cycle_vga(config: &mut WizardQemuConfig, delta: i32) {
+    let mut vga = config.vga.clone();
+    cycle_option(&mut vga, VGA_OPTIONS, delta);
+    config.set_vga(vga);
+}
+
+fn cycle_display(config: &mut WizardQemuConfig, options: &[&str], delta: i32) {
+    let backend = config.display.split(',').next().unwrap_or_default();
+    let mut selected = backend.to_owned();
+    cycle_option(&mut selected, options, delta);
+    if backend != selected {
+        config.set_display(selected);
+    }
 }
 
 fn cycle_option(current: &mut String, options: &[&str], delta: i32) {
@@ -3554,7 +3613,13 @@ fn render_step_confirm(app: &App, frame: &mut Frame, area: Rect) {
     ]));
     lines.push(Line::from(vec![
         Span::styled("Graphics:       ", Style::default().fg(Color::Yellow)),
-        Span::raw(&config.vga),
+        Span::raw(if config.has_non_vga_gpu() && config.vga != "none" {
+            format!("{} + {}", config.vga, config.graphics_device())
+        } else if config.graphics.enabled() || config.has_non_vga_gpu() {
+            config.graphics_device()
+        } else {
+            config.vga.clone()
+        }),
     ]));
     lines.push(Line::from(vec![
         Span::styled("Audio:          ", Style::default().fg(Color::Yellow)),

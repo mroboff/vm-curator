@@ -216,7 +216,9 @@ fn extract_vga(content: &str) -> Option<VgaType> {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '\\' && *c != ',' && *c != ')')
                 .collect();
-            let mapped = match device.as_str() {
+            // The video array quotes device strings containing hostmem and
+            // Venus options. The first comma ends the model inside the quote.
+            let mapped = match device.trim_matches(['\'', '"']) {
                 "VGA" => Some(VgaType::Std),
                 "virtio-vga" | "virtio-vga-gl" => Some(VgaType::Virtio),
                 "qxl-vga" => Some(VgaType::Qxl),

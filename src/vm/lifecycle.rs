@@ -86,10 +86,10 @@ impl<'de> Deserialize<'de> for WindowSize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VideoOverrideSpec {
+struct VideoOverrideSpec<'a> {
     default_flag: &'static str,
-    default_value: &'static str,
-    override_device: &'static str,
+    default_value: &'a str,
+    override_device: &'a str,
 }
 
 /// USB device for passthrough
@@ -2256,7 +2256,7 @@ fn strip_matching_quotes(value: &str) -> &str {
     }
 }
 
-fn parse_supported_video_arg_line(line: &str) -> Option<VideoOverrideSpec> {
+fn parse_supported_video_arg_line(line: &str) -> Option<VideoOverrideSpec<'_>> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
@@ -2295,7 +2295,7 @@ fn parse_supported_video_arg_line(line: &str) -> Option<VideoOverrideSpec> {
         let (default_value, override_device) = match device {
             "VGA" => ("VGA", "VGA"),
             "virtio-vga" => ("virtio-vga", "virtio-vga"),
-            "virtio-vga-gl" => ("virtio-vga-gl", "virtio-vga-gl"),
+            value if super::graphics::Graphics::parse_device(value).is_some() => (value, value),
             "qxl-vga" => ("qxl-vga", "qxl-vga"),
             _ => return None,
         };

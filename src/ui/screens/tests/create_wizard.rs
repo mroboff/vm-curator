@@ -136,8 +136,8 @@ fn next_visible_field_skips_forwards_with_bridge_backend() {
 #[test]
 fn next_visible_field_stays_put_at_bounds() {
     let cfg = WizardQemuConfig::default();
-    // No visible row beyond RtcLocal (idx 16) → stay put.
-    assert_eq!(next_visible_field(16, &cfg, 1), 16);
+    // No visible row beyond RtcLocal (idx 19) → stay put.
+    assert_eq!(next_visible_field(19, &cfg, 1), 19);
     // No row before Memory (idx 0) → stay put.
     assert_eq!(next_visible_field(0, &cfg, -1), 0);
 }
@@ -155,10 +155,148 @@ fn snap_focus_to_visible_moves_off_hidden_field() {
 #[test]
 fn snap_focus_to_visible_keeps_visible_focus_put() {
     let cfg = WizardQemuConfig::default();
-    // Memory (0), Network (4), and RtcLocal (16) are always visible.
+    // Memory (0), Network (4), and RtcLocal (19) are always visible.
     assert_eq!(snap_focus_to_visible(0, &cfg), 0);
     assert_eq!(snap_focus_to_visible(4, &cfg), 4);
-    assert_eq!(snap_focus_to_visible(16, &cfg), 16);
+    assert_eq!(snap_focus_to_visible(19, &cfg), 19);
+}
+
+#[test]
+fn host_memory_navigation_follows_blob_state() {
+    use crate::vm::graphics::Change;
+    let mut cfg = WizardQemuConfig::default();
+    assert_eq!(next_visible_field(14, &cfg, 1), 16);
+    cfg.change_graphics(Change::Blobs);
+    assert_eq!(next_visible_field(14, &cfg, 1), 15);
+    cfg.change_graphics(Change::Resize(1));
+    cfg.change_graphics(Change::Venus);
+    assert_eq!(cfg.graphics.hostmem(), Some("16G"));
+    cfg.change_graphics(Change::Resize(1));
+    assert_eq!(cfg.graphics.hostmem(), Some("256M"));
+    cfg.change_graphics(Change::Resize(-1));
+    assert_eq!(cfg.graphics.hostmem(), Some("16G"));
+    cfg.change_graphics(Change::Blobs);
+    assert!(!cfg.graphics.venus());
+    assert_eq!(next_visible_field(16, &cfg, -1), 14);
+}
+
+#[test]
+fn acceleration_respects_available_displays() {
+    use crate::vm::graphics::Change;
+    for (initial, available, expected) in [
+        ("gtk", "gtk", "gtk"),
+        ("gtk,grab-on-hover=on", "gtk", "gtk,grab-on-hover=on"),
+        ("none", "gtk", "gtk"),
+        ("gtk", "sdl", "sdl"),
+        ("sdl", "gtk", "gtk"),
+    ] {
+        let mut cfg = WizardQemuConfig {
+            display: initial.into(),
+            ..Default::default()
+        };
+        cfg.change_graphics_with_displays(Change::Venus, Some(&[available.into()]))
+            .unwrap();
+        assert_eq!(cfg.display, expected);
+        assert!(cfg.graphics.venus());
+    }
+    let mut cfg = WizardQemuConfig::default();
+    assert!(cfg
+        .change_graphics_with_displays(Change::Blobs, Some(&["none".into()]))
+        .is_err());
+    assert!(!cfg.graphics.enabled());
+    assert_eq!(cfg.vga, "std");
+}
+
+#[test]
+fn cycling_back_to_spice_restores_profile_adapter() {
+    use crate::vm::{create::generate_launch_script_with_os, graphics::Change};
+    let profiles = crate::metadata::QemuProfileStore::load_embedded();
+    let mut cfg = WizardQemuConfig::from_profile(profiles.get("mac-osx-leopard").unwrap());
+    cfg.change_graphics(Change::Venus);
+    assert_eq!(cfg.display, "sdl");
+    cycle_display(&mut cfg, DISPLAY_OPTIONS, 1);
+    assert_eq!(cfg.display, "spice-app");
+    assert!(!cfg.graphics.enabled());
+    let script = generate_launch_script_with_os(
+        "Test",
+        "disk.qcow2",
+        None,
+        false,
+        &cfg,
+        Some("mac-osx-leopard"),
+        None,
+    );
+    assert!(script.contains("VM_CURATOR_VIDEO_ARGS=(-vga none)"));
+    assert!(script.contains("-device vmware-svga,vgamem_mb=256"));
+    assert!(!script.contains("virtio-vga") && !script.contains("gl=on"));
+
+    cfg.change_graphics(Change::Venus);
+    cycle_vga(&mut cfg, 1);
+    assert_eq!(cfg.vga, "qxl");
+    let qxl = generate_launch_script_with_os(
+        "Test",
+        "disk.qcow2",
+        None,
+        false,
+        &cfg,
+        Some("mac-osx-leopard"),
+        None,
+    );
+    assert!(qxl.contains("VM_CURATOR_VIDEO_ARGS=(-vga qxl)"));
+    assert!(!qxl.contains("vmware-svga"));
+    assert_eq!(
+        cfg.extra_args,
+        profiles.get("mac-osx-leopard").unwrap().extra_args
+    );
+}
+
+#[test]
+fn cycling_vga_cleans_up_display_gl_without_losing_selected_adapter() {
+    use crate::vm::{
+        create::generate_launch_script_with_os,
+        graphics::{inspect, Graphics},
+    };
+    let mut cfg = WizardQemuConfig::from_profile(&crate::metadata::QemuProfile {
+        extra_args: vec![
+            "-device virtio-vga-gl".into(),
+            "-display gtk,gl=core,grab-on-hover=on".into(),
+        ],
+        ..Default::default()
+    });
+    assert!(cfg.graphics.enabled());
+    cycle_vga(&mut cfg, 1);
+    assert_eq!(cfg.vga, "qxl");
+    assert_eq!(cfg.display, "gtk,grab-on-hover=on");
+    let script =
+        generate_launch_script_with_os("Test", "disk.qcow2", None, false, &cfg, None, None);
+    assert_eq!(inspect(&script).unwrap(), Graphics::Off);
+    assert!(script.contains("VM_CURATOR_VIDEO_ARGS=(-vga qxl)"));
+}
+
+#[test]
+fn cycling_vga_back_to_none_restores_the_bundled_gpu() {
+    use crate::vm::create::generate_launch_script_with_os;
+    let profiles = crate::metadata::QemuProfileStore::load_embedded();
+    let mut cfg = WizardQemuConfig::from_profile(profiles.get("mac-osx-leopard").unwrap());
+    let generate = |cfg: &WizardQemuConfig| {
+        generate_launch_script_with_os(
+            "Test",
+            "disk.qcow2",
+            None,
+            false,
+            cfg,
+            Some("mac-osx-leopard"),
+            None,
+        )
+    };
+    let original = generate(&cfg);
+    assert!(original.contains("-device vmware-svga,vgamem_mb=256"));
+    cycle_vga(&mut cfg, 1);
+    assert_eq!(cfg.vga, "std");
+    assert!(!generate(&cfg).contains("vmware-svga"));
+    cycle_vga(&mut cfg, -1);
+    assert_eq!(cfg.vga, "none");
+    assert_eq!(generate(&cfg), original);
 }
 
 #[test]

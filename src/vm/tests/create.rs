@@ -105,7 +105,7 @@ fn test_generate_video_args_setup_keeps_unsupported_vga_without_override_device(
 fn test_generate_video_args_setup_uses_gl_device_when_enabled() {
     let config = WizardQemuConfig {
         vga: "virtio".to_string(),
-        gl_acceleration: true,
+        graphics: crate::vm::graphics::Graphics::OpenGl,
         ..WizardQemuConfig::default()
     };
     let setup = generate_video_args_setup(&config);
@@ -181,7 +181,9 @@ fn test_build_qemu_command_basic() {
         rtc_localtime: false,
         usb_tablet: true,
         display: "gtk".to_string(),
-        gl_acceleration: false,
+        graphics: Default::default(),
+        profile_gl_device: None,
+        profile_primary_device: None,
         network_backend: "user".to_string(),
         port_forwards: vec![],
         bridge_name: None,
@@ -392,7 +394,9 @@ fn test_build_qemu_command_with_bios() {
         network_model: "none".to_string(),
         disk_interface: "scsi".to_string(),
         enable_kvm: false,
-        gl_acceleration: false,
+        graphics: Default::default(),
+        profile_gl_device: None,
+        profile_primary_device: None,
         uefi: false,
         tpm: false,
         rtc_localtime: false,
@@ -765,7 +769,9 @@ fn macos_uefi_config() -> WizardQemuConfig {
         network_model: "vmxnet3".to_string(),
         disk_interface: "ide".to_string(),
         enable_kvm: true,
-        gl_acceleration: false,
+        graphics: Default::default(),
+        profile_gl_device: None,
+            profile_primary_device: None,
         uefi: true,
         tpm: false,
         rtc_localtime: false,
@@ -793,7 +799,9 @@ fn macos_non_uefi_config() -> WizardQemuConfig {
         network_model: "vmxnet3".to_string(),
         disk_interface: "ide".to_string(),
         enable_kvm: true,
-        gl_acceleration: false,
+        graphics: Default::default(),
+        profile_gl_device: None,
+        profile_primary_device: None,
         uefi: false,
         tpm: false,
         rtc_localtime: false,
@@ -971,25 +979,50 @@ fn test_non_spice_display_has_no_agent_channel() {
 }
 
 #[test]
-fn test_spice_agent_channel_with_gl_acceleration() {
-    // virtio-vga-gl + spice-app should still carry the agent channel.
-    let config = WizardQemuConfig {
-        display: "spice-app".to_string(),
-        vga: "virtio".to_string(),
-        gl_acceleration: true,
-        ..WizardQemuConfig::default()
-    };
-    let cmd = build_qemu_command_with_os(&config, "disk.qcow2", &InstallMedia::None, None, None);
-    let setup = generate_video_args_setup(&config);
-
-    assert!(cmd.contains("\"${VM_CURATOR_VIDEO_ARGS[@]}\""));
-    assert!(setup.contains("VM_CURATOR_VIDEO_ARGS=(-device virtio-vga-gl)"));
-    assert!(
-        cmd.contains("-display spice-app,gl=on"),
-        "gl display present"
-    );
-    for arg in SPICE_AGENT_ARGS {
-        assert!(cmd.contains(arg), "agent arg `{}` present with GL", arg);
+fn accelerated_library_config_uses_compatible_video_and_display() {
+    use crate::vm::graphics::{Change, Graphics};
+    for mode in [
+        Graphics::OpenGl,
+        Graphics::Off.changed(Change::Blobs),
+        Graphics::Off.changed(Change::Venus),
+    ] {
+        for (requested, expected) in [
+            ("gtk", "gtk"),
+            ("sdl", "sdl"),
+            ("none", "sdl"),
+            ("spice-app", "sdl"),
+        ] {
+            let config = WizardQemuConfig {
+                display: requested.to_owned(),
+                graphics: mode,
+                ..Default::default()
+            };
+            assert_eq!(config.vga, "std");
+            let script = generate_launch_script_with_os(
+                "Test",
+                "disk.qcow2",
+                None,
+                false,
+                &config,
+                None,
+                None,
+            );
+            assert!(script.contains(&format!("-display {expected},gl=on")));
+            assert!(!script.contains("-audiodev spice"));
+            for arg in SPICE_AGENT_ARGS {
+                assert!(!script.contains(arg));
+            }
+            let setup = generate_video_args_setup(&config);
+            assert_eq!(
+                eval_video_args_setup(&setup, None),
+                ["-device", &mode.device()]
+            );
+            assert_eq!(
+                eval_video_args_setup(&setup, Some("1024x768"))[1],
+                format!("{},xres=1024,yres=768", mode.device())
+            );
+            assert_eq!(crate::vm::graphics::inspect(&script).unwrap(), mode);
+        }
     }
 }
 
