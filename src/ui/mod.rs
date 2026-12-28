@@ -14,7 +14,6 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::backend::CrosstermBackend;
 use ratatui::prelude::*;
-use regex::Regex;
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1126,22 +1125,18 @@ fn handle_management(app: &mut App, key: KeyEvent) -> Result<()> {
                             app.single_gpu_selected_field = 0;
                             app.push_screen(Screen::SingleGpuSetup);
                         }
-                        MenuAction::Toggle3dAccel => {
+                        MenuAction::Graphics(change) => {
                             if let Some(vm) = app.selected_vm() {
-                                let script_path = vm.launch_script.clone();
-                                let was_on = vm.config.has_gl_acceleration();
-                                match toggle_vm_gl_acceleration(&script_path) {
-                                    Ok(result) => {
-                                        let now = if !was_on { "enabled" } else { "disabled" };
-                                        let extra = if result.display_swapped_to_sdl {
-                                            " (display switched to SDL)"
-                                        } else {
-                                            ""
-                                        };
-                                        app.set_status(format!("3D acceleration {}{}", now, extra));
+                                let displays = app
+                                    .display_capabilities
+                                    .get(vm.config.emulator.command())
+                                    .map(Vec::as_slice);
+                                match update_graphics(&vm.launch_script, change, displays) {
+                                    Ok(message) => {
                                         app.reload_selected_vm_script();
+                                        app.set_status(message);
                                     }
-                                    Err(e) => app.set_status(format!("Failed to toggle 3D: {}", e)),
+                                    Err(e) => app.set_status(format!("Graphics unchanged: {e}")),
                                 }
                             }
                         }
@@ -1854,93 +1849,44 @@ fn handle_display_options(app: &mut App, key: KeyEvent) -> Result<()> {
     Ok(())
 }
 
-/// Result of toggling 3D acceleration on an existing VM.
-struct GlToggleResult {
-    /// Whether the toggle also auto-swapped the display backend from gtk to sdl
-    /// (sdl gives noticeably better 3D performance than gtk).
-    display_swapped_to_sdl: bool,
+/// Parse the complete candidate without executing VM commands before writing it.
+fn save_graphics_script(path: &std::path::Path, script: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut bash = Command::new("bash")
+        .env_remove("BASH_ENV")
+        .arg("-n")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let written = bash.stdin.take().unwrap().write_all(script.as_bytes());
+    let result = bash.wait_with_output()?;
+    anyhow::ensure!(
+        result.status.success(),
+        "Invalid launch script: {}",
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    written?;
+    std::fs::write(path, script)?;
+    Ok(())
 }
 
-/// Keep the launch-time window-size override's device in sync with a 3D
-/// toggle. `VM_CURATOR_VIDEO_DEVICE` is what the setup block uses at runtime;
-/// if it still says `virtio-vga`, the override replaces `virtio-vga-gl` with a
-/// non-GL device whenever a default window size is configured.
-fn replace_video_device_var(content: &str, device: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    for line in content.lines() {
-        let indent_len = line.len() - line.trim_start().len();
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("VM_CURATOR_VIDEO_DEVICE=") {
-            out.push_str(&line[..indent_len]);
-            out.push_str("VM_CURATOR_VIDEO_DEVICE=");
-            out.push_str(device);
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    if !content.ends_with('\n') {
-        out.pop();
-    }
-    out
-}
-
-/// Toggle para-virtualized 3D acceleration in a VM's launch.sh.
-///
-/// Enable: replace `-vga <X>` with `-device virtio-vga-gl`, append `,gl=on`
-///   to the `-display <X>` line, and swap gtk → sdl if necessary.
-/// Disable: replace `-device virtio-vga-gl` with `-vga virtio`, strip
-///   `,gl=on` from the display line.
-fn toggle_vm_gl_acceleration(script_path: &std::path::Path) -> Result<GlToggleResult> {
-    let content = std::fs::read_to_string(script_path)?;
-
-    let currently_on = content.contains("virtio-vga-gl") || content.contains("gl=on");
-    let mut display_swapped_to_sdl = false;
-
-    let new_content = if currently_on {
-        // === Disable 3D ===
-        // Replace `-device virtio-vga-gl` with `-vga virtio` (best Linux default
-        // when we can't recover the original VGA choice).
-        let device_re = Regex::new(r"-device[ \t]+virtio-vga-gl(?:[,\w=-]*)?")?;
-        let after_device = device_re.replace_all(&content, "-vga virtio").to_string();
-        // Strip `,gl=on` from `-display <X>,gl=on`.
-        let display_re = Regex::new(r"(-display[ \t]+[\w-]+),gl=on")?;
-        let after_display = display_re.replace_all(&after_device, "$1").to_string();
-        replace_video_device_var(&after_display, "virtio-vga")
+fn update_graphics(
+    path: &std::path::Path,
+    change: crate::vm::graphics::Change,
+    detected: Option<&[String]>,
+) -> Result<String> {
+    let script = std::fs::read_to_string(path)?;
+    let (updated, graphics) = match detected {
+        Some(displays) => crate::vm::graphics::edit_with_displays(&script, change, Some(displays)),
+        None => crate::vm::graphics::edit(&script, change),
+    }?;
+    save_graphics_script(path, &updated)?;
+    Ok(if graphics.enabled() {
+        format!("Next boot: {}", graphics.device())
     } else {
-        // === Enable 3D ===
-        // Replace `-vga <X>` with `-device virtio-vga-gl`.
-        let vga_re = Regex::new(r"-vga[ \t]+[\w-]+")?;
-        let after_vga = if vga_re.is_match(&content) {
-            vga_re
-                .replace_all(&content, "-device virtio-vga-gl")
-                .to_string()
-        } else {
-            content.clone()
-        };
-        // Add `,gl=on` to `-display <X>` if not already there. Swap gtk → sdl
-        // for noticeably better 3D performance.
-        let display_re = Regex::new(r"-display[ \t]+([\w-]+)(,gl=on)?")?;
-        let mut swapped = false;
-        let after_display = display_re
-            .replace_all(&after_vga, |caps: &regex::Captures| {
-                let backend = caps.get(1).map(|m| m.as_str()).unwrap_or("sdl");
-                let new_backend = if backend == "gtk" {
-                    swapped = true;
-                    "sdl"
-                } else {
-                    backend
-                };
-                format!("-display {},gl=on", new_backend)
-            })
-            .to_string();
-        display_swapped_to_sdl = swapped;
-        replace_video_device_var(&after_display, "virtio-vga-gl")
-    };
-
-    std::fs::write(script_path, new_content)?;
-    Ok(GlToggleResult {
-        display_swapped_to_sdl,
+        "OpenGL disabled for the next boot".into()
     })
 }
 
@@ -1948,26 +1894,7 @@ fn toggle_vm_gl_acceleration(script_path: &std::path::Path) -> Result<GlToggleRe
 fn update_vm_display(script_path: &std::path::Path, new_display: &str) -> Result<()> {
     let content = std::fs::read_to_string(script_path)?;
 
-    // Regex to match -display with optional gl=on suffix
-    // Uses [\w-]+ to match hyphenated backends like spice-app
-    let display_re = Regex::new(r"-display[ \t]+([\w-]+)(,gl=on)?")?;
-
-    let new_content = if display_re.is_match(&content) {
-        // Replace existing -display setting, preserving gl=on if present
-        display_re
-            .replace_all(&content, |caps: &regex::Captures| {
-                if caps.get(2).is_some() {
-                    format!("-display {},gl=on", new_display)
-                } else {
-                    format!("-display {}", new_display)
-                }
-            })
-            .to_string()
-    } else {
-        // No -display found, this shouldn't happen for wizard-generated scripts
-        // but handle gracefully
-        content
-    };
+    let new_content = crate::vm::graphics::change_display(&content, new_display)?;
 
     // Add the SPICE guest-agent channel (clipboard sharing) when switching to
     // spice-app; remove it when switching away. Keeps copy/paste working without
@@ -1975,8 +1902,7 @@ fn update_vm_display(script_path: &std::path::Path, new_display: &str) -> Result
     let new_content =
         crate::vm::create::set_spice_agent_args(&new_content, new_display == "spice-app");
 
-    std::fs::write(script_path, new_content)?;
-    Ok(())
+    save_graphics_script(script_path, &new_content)
 }
 
 /// Persist the current USB device selection to the VM's launch.sh, then set a
@@ -3063,6 +2989,132 @@ mod tests {
     use crate::vm::QemuConfig;
     use std::cell::Cell;
 
+    #[test]
+    fn switching_from_spice_updates_audio_in_every_boot_mode() {
+        use crate::vm::{create::generate_launch_script_with_os, graphics::Change};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        let config = crate::wizard_types::WizardQemuConfig {
+            display: "spice-app".into(),
+            vga: "virtio".into(),
+            ..Default::default()
+        };
+        let original =
+            generate_launch_script_with_os("Test", "disk.qcow2", None, false, &config, None, None);
+        let branches = original.matches("-display spice-app").count();
+        assert!(branches > 1);
+        std::fs::write(&path, original).unwrap();
+        update_vm_display(&path, "sdl").unwrap();
+        update_graphics(&path, Change::Venus, None).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(updated.matches("-display sdl,gl=on").count(), branches);
+        assert_eq!(updated.matches("-audiodev pa,id=audio0").count(), branches);
+        assert!(!updated.contains("-audiodev spice"));
+        assert!(updated.contains("venus=on"));
+        update_graphics(&path, Change::OpenGl, None).unwrap();
+        update_vm_display(&path, "spice-app").unwrap();
+        let restored = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            restored.matches("-audiodev spice,id=audio0").count(),
+            branches
+        );
+        assert!(!restored.contains("-audiodev pa"));
+    }
+
+    #[test]
+    fn disable_display_only_gl_on_implicit_vga_then_switch_backend() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        let script = "qemu-system-x86_64 -display gtk,gl=on\n";
+        std::fs::write(&path, script).unwrap();
+        assert!(update_vm_display(&path, "none").is_err());
+        update_graphics(&path, Change::OpenGl, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "qemu-system-x86_64 -display gtk\n"
+        );
+        update_vm_display(&path, "none").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "qemu-system-x86_64 -display none\n"
+        );
+        assert!(update_graphics(&path, Change::Venus, None).is_err());
+    }
+
+    #[test]
+    fn unresolved_video_devices_never_leave_a_partial_display_edit() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        for prefix in [
+            "VIDEO=(-device virtio-vga-gl)",
+            "VIDEO=(\n    -device\n    virtio-vga-gl\n)",
+            "VIDEO=(-device \"$GPU\")",
+            "VM_CURATOR_VIDEO_DEVICE=virtio-vga-gl\nVM_CURATOR_VIDEO_ARGS=(-device \"$VM_CURATOR_VIDEO_DEVICE\")",
+        ] {
+            let original = format!("{prefix}\nqemu-system-x86_64 \"${{VIDEO[@]}}\" -display sdl,gl=on\n");
+            std::fs::write(&path,&original).unwrap();
+            assert!(update_graphics(&path, Change::OpenGl, None).is_err());
+            assert!(update_vm_display(&path,"none").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),original);
+        }
+    }
+
+    #[test]
+    fn unsafe_graphics_edits_leave_launch_script_untouched() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        for original in [
+            "DISPLAY_ARGS=\"-display sdl,gl=on\"\nqemu-system-x86_64 -device virtio-vga-gl $DISPLAY_ARGS\n",
+            "qemu-system-x86_64 -vga std -display gtk -name \"test -vga std\"\n",
+            "message=\"example\n-vga std -display gtk\n\"\nqemu-system-x86_64 -vga std -display gtk\n",
+            "cat <<'EOF'\n-vga std -display gtk\nEOF\nqemu-system-x86_64 -vga std -display gtk\n",
+            "if true; then\nqemu-system-x86_64 -vga std -display gtk\n",
+        ] {
+            std::fs::write(&path, original).unwrap();
+            assert!(update_graphics(&path, Change::Venus, None).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert!(update_vm_display(&path, "sdl").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn display_requires_gl_support_until_opengl_is_disabled() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        let marker = dir.path().join("executed");
+        std::fs::write(
+            &path,
+            format!(
+                "touch '{}'\nqemu-system-x86_64 -vga std -display gtk\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        for change in [Change::Venus, Change::Venus, Change::Blobs] {
+            update_graphics(&path, change, None).unwrap();
+            let before = std::fs::read_to_string(&path).unwrap();
+            for backend in ["none", "vnc", "spice-app"] {
+                assert!(update_vm_display(&path, backend).is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            }
+        }
+        update_vm_display(&path, "gtk").unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("-display gtk,gl=on"));
+        update_graphics(&path, Change::OpenGl, None).unwrap();
+        update_vm_display(&path, "none").unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("-display none\n"));
+        assert!(!marker.exists());
+    }
+
     fn vm_with_disks(disks: Vec<DiskConfig>) -> crate::vm::DiscoveredVm {
         crate::vm::DiscoveredVm {
             id: "test-vm".to_string(),
@@ -3525,17 +3577,17 @@ mod tests {
         )
         .unwrap();
 
-        toggle_vm_gl_acceleration(&script).unwrap();
+        update_graphics(&script, crate::vm::graphics::Change::OpenGl, None).unwrap();
         let enabled = std::fs::read_to_string(&script).unwrap();
         assert!(enabled.contains("VM_CURATOR_VIDEO_DEVICE=virtio-vga-gl"));
         assert!(enabled.contains("VM_CURATOR_VIDEO_ARGS=(-device virtio-vga-gl)"));
-        assert!(enabled.contains("-display sdl,gl=on"));
+        assert!(enabled.contains("-display gtk,gl=on"));
 
-        toggle_vm_gl_acceleration(&script).unwrap();
+        update_graphics(&script, crate::vm::graphics::Change::OpenGl, None).unwrap();
         let disabled = std::fs::read_to_string(&script).unwrap();
         assert!(disabled.contains("VM_CURATOR_VIDEO_DEVICE=virtio-vga"));
         assert!(disabled.contains("VM_CURATOR_VIDEO_ARGS=(-vga virtio)"));
-        assert!(disabled.contains("-display sdl"));
+        assert!(disabled.contains("-display gtk"));
         assert!(!disabled.contains("gl=on"));
     }
 

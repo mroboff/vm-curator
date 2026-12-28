@@ -333,19 +333,13 @@ impl QemuConfig {
             .or_else(|| self.disks.iter().find(|d| d.role == DiskRole::System))
     }
 
-    /// Whether para-virtualized 3D acceleration is currently enabled.
-    /// Detected from the raw script (gl=on on display, virtio-vga-gl device,
-    /// or any extra_arg containing those tokens).
+    /// Prefer the current launch script over cached extra arguments.
     pub fn has_gl_acceleration(&self) -> bool {
-        if self
-            .extra_args
-            .iter()
-            .any(|arg| arg.contains("virtio-vga-gl") || arg.contains("gl=on"))
-        {
-            return true;
+        if self.raw_script.is_empty() {
+            super::graphics::current(&self.extra_args.join(" ")).enabled()
+        } else {
+            super::graphics::current(&self.raw_script).enabled()
         }
-        let s = &self.raw_script;
-        s.contains("virtio-vga-gl") || s.contains("gl=on")
     }
 }
 

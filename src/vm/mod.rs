@@ -1,5 +1,6 @@
 pub mod create;
 pub mod discovery;
+pub mod graphics;
 pub mod import;
 pub mod launch_parser;
 pub mod lifecycle;

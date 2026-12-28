@@ -29,7 +29,7 @@ pub enum MenuAction {
     MultiGpuPassthrough,
     SingleGpuPassthrough,
     ChangeDisplay,
-    Toggle3dAccel,
+    Graphics(crate::vm::graphics::Change),
     EditNotes,
     RenameVm,
     ResizeStorage,
@@ -96,12 +96,14 @@ pub fn get_menu_items(vm: &DiscoveredVm, config: &Config) -> Vec<MenuItem> {
         });
     }
 
-    let gl_desc: &'static str = if vm.config.has_gl_acceleration() {
-        "Currently ON - toggle off"
+    use crate::vm::graphics::{inspect, Change, Graphics};
+    let parsed = if vm.config.raw_script.is_empty() && vm.config.has_gl_acceleration() {
+        Ok(Graphics::OpenGl)
     } else {
-        "Currently OFF - toggle on"
+        inspect(&vm.config.raw_script)
     };
-
+    let custom = parsed.is_err();
+    let graphics = parsed.unwrap_or_default();
     items.extend([
         MenuItem {
             name: "Change Display",
@@ -109,10 +111,47 @@ pub fn get_menu_items(vm: &DiscoveredVm, config: &Config) -> Vec<MenuItem> {
             action: MenuAction::ChangeDisplay,
         },
         MenuItem {
-            name: "3D Acceleration (non-pass-through)",
-            description: gl_desc,
-            action: MenuAction::Toggle3dAccel,
+            name: "3D Acceleration (OpenGL)",
+            description: if custom {
+                "Custom script - edit manually"
+            } else if graphics.enabled() {
+                "ON - disable all acceleration"
+            } else {
+                "OFF - enable VirtIO GL"
+            },
+            action: MenuAction::Graphics(Change::OpenGl),
         },
+        MenuItem {
+            name: "Memory Blobs",
+            description: if custom {
+                "Custom script - edit manually"
+            } else if graphics.blobs() {
+                "ON - disable blobs and Venus"
+            } else {
+                "OFF - enable with OpenGL"
+            },
+            action: MenuAction::Graphics(Change::Blobs),
+        },
+        MenuItem {
+            name: "Vulkan (Venus)",
+            description: if custom {
+                "Custom script - edit manually"
+            } else if graphics.venus() {
+                "ON - disable Venus only"
+            } else {
+                "OFF - enable with OpenGL and blobs"
+            },
+            action: MenuAction::Graphics(Change::Venus),
+        },
+    ]);
+    if let Some(size) = graphics.hostmem() {
+        items.push(MenuItem {
+            name: "Host Memory Window (Enter to cycle)",
+            description: size,
+            action: MenuAction::Graphics(Change::Resize(1)),
+        });
+    }
+    items.extend([
         MenuItem {
             name: "Edit Notes",
             description: "Add or edit personal notes for this VM",
@@ -660,6 +699,65 @@ mod tests {
             custom_name: None,
             os_profile: None,
             notes: None,
+        }
+    }
+
+    #[test]
+    fn gl_label_matches_toggle_even_with_comments_or_display_only_gl() {
+        use crate::vm::graphics::{edit, Change};
+        let mut vm = test_vm();
+        for (script, enabled) in [
+            ("-vga virtio -display gtk,gl=on", true),
+            (
+                "-vga std -display gtk # formerly -device virtio-vga-gl",
+                false,
+            ),
+        ] {
+            vm.config.raw_script = script.into();
+            let items = get_menu_items(&vm, &Config::default());
+            let toggle = items
+                .iter()
+                .find(|item| item.action == MenuAction::Graphics(Change::OpenGl))
+                .unwrap();
+            assert_eq!(toggle.description.starts_with("ON"), enabled);
+            let (updated, mode) = edit(script, Change::OpenGl).unwrap();
+            assert_eq!(mode.enabled(), !enabled);
+            vm.config.raw_script = updated;
+            assert_eq!(vm.config.has_gl_acceleration(), !enabled);
+        }
+    }
+
+    #[test]
+    fn graphics_menu_reflects_saved_script() {
+        use crate::vm::graphics::Change;
+        let mut vm = test_vm();
+        let dir = tempfile::tempdir().unwrap();
+        vm.launch_script = dir.path().join("launch.sh");
+        std::fs::write(
+            &vm.launch_script,
+            "-device usb-tablet -device virtio-vga-gl -display sdl,gl=on\n",
+        )
+        .unwrap();
+        for (change, expected) in [
+            (Change::Venus, Some("8G")),
+            (Change::Resize(1), Some("16G")),
+            (Change::Resize(1), Some("256M")),
+            (Change::OpenGl, None),
+        ] {
+            crate::ui::update_graphics(&vm.launch_script, change, None).unwrap();
+            vm.config.raw_script = std::fs::read_to_string(&vm.launch_script).unwrap();
+            let items = get_menu_items(&vm, &Config::default());
+            let size = items
+                .iter()
+                .find(|i| i.action == MenuAction::Graphics(Change::Resize(1)));
+            assert_eq!(size.map(|i| i.description), expected);
+            for toggle in [Change::OpenGl, Change::Blobs, Change::Venus] {
+                let item = items
+                    .iter()
+                    .find(|i| i.action == MenuAction::Graphics(toggle))
+                    .unwrap();
+                assert_eq!(item.description.starts_with("ON"), expected.is_some());
+            }
         }
     }
 

@@ -198,8 +198,12 @@ pub struct WizardQemuConfig {
     pub disk_interface: String,
     /// Enable KVM acceleration
     pub enable_kvm: bool,
-    /// Enable 3D/GL acceleration (requires virtio-vga)
-    pub gl_acceleration: bool,
+    /// VirtIO graphics mode. Use change_graphics to update VGA and display together.
+    pub graphics: crate::vm::graphics::Graphics,
+    /// Original GL device from a profile, including QEMU-specific options.
+    pub profile_gl_device: Option<String>,
+    /// Non-GL adapter in extra_args replaced by an explicit wizard selection.
+    pub profile_primary_device: Option<String>,
     /// UEFI boot mode
     pub uefi: bool,
     /// TPM emulation
@@ -237,7 +241,9 @@ impl Default for WizardQemuConfig {
             network_model: "e1000".to_string(),
             disk_interface: "ide".to_string(),
             enable_kvm: true,
-            gl_acceleration: false,
+            graphics: Default::default(),
+            profile_gl_device: None,
+            profile_primary_device: None,
             uefi: false,
             tpm: false,
             rtc_localtime: false,
@@ -254,12 +260,116 @@ impl Default for WizardQemuConfig {
 }
 
 impl WizardQemuConfig {
+    /// A non-VGA GPU can coexist with the separately selected VGA adapter.
+    pub fn has_non_vga_gpu(&self) -> bool {
+        self.profile_gl_device
+            .as_deref()
+            .is_some_and(|model| model.starts_with("virtio-gpu-gl"))
+    }
+
+    pub fn graphics_device(&self) -> String {
+        self.graphics
+            .profile_device(self.profile_gl_device.as_deref())
+    }
+
+    fn disable_graphics(&mut self) {
+        self.graphics = Default::default();
+        self.display = crate::vm::graphics::display_with_gl(&self.display, false);
+        if !self.has_non_vga_gpu()
+            && (self.profile_primary_device.is_some()
+                || crate::vm::graphics::has_vga_device(&self.extra_args))
+        {
+            self.vga = "none".into();
+        }
+    }
+
+    /// Keep the original profile device available if the user cycles back to "none".
+    pub fn set_vga(&mut self, vga: String) {
+        if vga != "virtio" && self.graphics.enabled() && !self.has_non_vga_gpu() {
+            self.disable_graphics();
+        }
+        self.vga = vga;
+    }
+
+    pub fn set_display(&mut self, display: String) {
+        self.display = display;
+        if !crate::vm::graphics::supports_gl(&self.display) && self.graphics.enabled() {
+            self.disable_graphics();
+        }
+    }
+
+    pub fn change_graphics(&mut self, change: crate::vm::graphics::Change) {
+        self.change_graphics_with_displays(change, None)
+            .expect("GTK and SDL are available as defaults without detection");
+    }
+
+    pub(crate) fn change_graphics_with_displays(
+        &mut self,
+        change: crate::vm::graphics::Change,
+        detected: Option<&[String]>,
+    ) -> Result<()> {
+        use crate::vm::graphics::supports_gl;
+        let next = self.graphics.changed(change);
+        if next.enabled() {
+            let available = |name: &str| detected.is_none_or(|list| list.iter().any(|d| d == name));
+            let backend = self.display.split(',').next().unwrap_or_default();
+            if !supports_gl(backend) || !available(backend) {
+                self.display = ["sdl", "gtk"]
+                    .into_iter()
+                    .find(|name| available(name))
+                    .ok_or_else(|| anyhow::anyhow!("This QEMU build offers neither GTK nor SDL"))?
+                    .into();
+            }
+            if !self.has_non_vga_gpu() {
+                self.vga = "virtio".into();
+            }
+            self.graphics = next;
+        } else if self.graphics.enabled() {
+            self.disable_graphics();
+        }
+        Ok(())
+    }
+
     /// Create from a QEMU profile
     pub fn from_profile(profile: &crate::metadata::QemuProfile) -> Self {
-        let gl_acceleration = profile
-            .extra_args
-            .iter()
-            .any(|arg| arg.contains("virtio-vga-gl") || arg.contains("gl=on"));
+        use crate::vm::graphics::{filter_video_args, Graphics};
+        let mut graphics = Graphics::Off;
+        let mut profile_gl_device = None;
+        let mut profile_primary_device = None;
+        let mut display = profile.display.clone();
+        let extra_args = filter_video_args(&profile.extra_args, |flag, value| match flag {
+            "-device" => {
+                let Some(mode) = Graphics::profile_mode(value) else {
+                    // Prefer the VGA adapter regardless of device ordering. With
+                    // -vga none the first non-VGA GPU can also be the primary.
+                    if crate::vm::graphics::is_vga_device(value)
+                        || (profile.vga == "none" && profile_primary_device.is_none())
+                    {
+                        profile_primary_device = Some(value.to_owned());
+                    }
+                    return false;
+                };
+                if profile_gl_device.is_some() {
+                    return false;
+                }
+                graphics = mode;
+                profile_gl_device = Some(value.to_owned());
+                true
+            }
+            "-display" if crate::vm::graphics::supports_gl(value) => {
+                display = value.to_owned();
+                true
+            }
+            _ => false,
+        });
+        let non_vga = profile_gl_device
+            .as_deref()
+            .is_some_and(|model| model.starts_with("virtio-gpu-gl"));
+        // A managed GL adapter already owns the graphics slot. All other
+        // devices in the profile are independent of its mode and window size.
+        if graphics.enabled() {
+            profile_primary_device = None;
+        }
 
         Self {
             emulator: profile.emulator.clone(),
@@ -267,22 +377,30 @@ impl WizardQemuConfig {
             cpu_cores: profile.cpu_cores,
             cpu_model: profile.cpu_model.clone(),
             machine: profile.machine.clone(),
-            vga: profile.vga.clone(),
+            vga: if graphics.enabled() && !non_vga {
+                "virtio".into()
+            } else if profile_primary_device.is_some() {
+                "none".into()
+            } else {
+                profile.vga.clone()
+            },
             audio: profile.audio.clone(),
             network_model: profile.network_model.clone(),
             disk_interface: profile.disk_interface.clone(),
             enable_kvm: profile.enable_kvm,
-            gl_acceleration,
+            graphics,
+            profile_gl_device,
+            profile_primary_device,
             uefi: profile.uefi,
             tpm: profile.tpm,
             rtc_localtime: profile.rtc_localtime,
             usb_tablet: profile.usb_tablet,
-            display: profile.display.clone(),
+            display,
             network_backend: profile.network_backend.clone(),
             port_forwards: Vec::new(),
             bridge_name: None,
             mac_address: None,
-            extra_args: profile.extra_args.clone(),
+            extra_args,
             bios_path: None,
         }
     }

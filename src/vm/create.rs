@@ -1039,12 +1039,20 @@ fn shell_array_literal(args: &[String]) -> String {
     literal
 }
 
-fn video_args_for_config(config: &WizardQemuConfig) -> (Vec<String>, Option<&'static str>) {
-    if config.gl_acceleration && config.vga == "virtio" {
-        (
-            vec!["-device".to_string(), "virtio-vga-gl".to_string()],
-            Some("virtio-vga-gl"),
-        )
+fn video_args_for_config(config: &WizardQemuConfig) -> (Vec<String>, Option<String>) {
+    if config.graphics.enabled() || config.has_non_vga_gpu() {
+        let device = config.graphics_device();
+        let window_device = (!device
+            .split(',')
+            .any(|field| field.starts_with("xres=") || field.starts_with("yres=")))
+        .then(|| device.clone());
+        let mut args = Vec::new();
+        // Keep an explicit VGA adapter, including "none" to suppress defaults.
+        if config.has_non_vga_gpu() {
+            args.extend(["-vga".to_string(), config.vga.clone()]);
+        }
+        args.extend(["-device".to_string(), device]);
+        (args, window_device)
     } else {
         let override_device = match config.vga.as_str() {
             "std" => Some("VGA"),
@@ -1054,14 +1062,19 @@ fn video_args_for_config(config: &WizardQemuConfig) -> (Vec<String>, Option<&'st
         };
         (
             vec!["-vga".to_string(), config.vga.clone()],
-            override_device,
+            override_device.map(str::to_string),
         )
     }
 }
 
 fn generate_video_args_setup(config: &WizardQemuConfig) -> String {
     let (default_args, override_device) = video_args_for_config(config);
-    let override_device = override_device.unwrap_or("");
+    let override_device = override_device.as_deref().unwrap_or("");
+    let override_prefix = if config.has_non_vga_gpu() {
+        format!("-vga {} ", shell_escape(&config.vga))
+    } else {
+        String::new()
+    };
 
     format!(
         r#"# Optional vm-curator window-size override
@@ -1072,7 +1085,7 @@ if [[ -n "${{VM_CURATOR_WINDOW_SIZE:-}}" && -n "$VM_CURATOR_VIDEO_DEVICE" ]]; th
         VM_CURATOR_WIDTH="${{BASH_REMATCH[1]}}"
         VM_CURATOR_HEIGHT="${{BASH_REMATCH[2]}}"
         if (( VM_CURATOR_WIDTH >= 320 && VM_CURATOR_WIDTH <= 16384 && VM_CURATOR_HEIGHT >= 200 && VM_CURATOR_HEIGHT <= 16384 )); then
-            VM_CURATOR_VIDEO_ARGS=(-device "${{VM_CURATOR_VIDEO_DEVICE}},xres=${{VM_CURATOR_WIDTH}},yres=${{VM_CURATOR_HEIGHT}}")
+            VM_CURATOR_VIDEO_ARGS=({override_prefix}-device "${{VM_CURATOR_VIDEO_DEVICE}},xres=${{VM_CURATOR_WIDTH}},yres=${{VM_CURATOR_HEIGHT}}")
         fi
     fi
 fi
@@ -1129,7 +1142,20 @@ pub fn generate_launch_script_with_os<'a>(
     script.push_str(&format!("# {} VM Launch Script\n", comment_safe(vm_name)));
     script.push_str(&format!(
         "# {} CPUs, {}MB RAM, {} graphics, {} disk interface\n",
-        config.cpu_cores, config.memory_mb, config.vga, config.disk_interface
+        config.cpu_cores,
+        config.memory_mb,
+        if config.has_non_vga_gpu() {
+            format!(
+                "{} + {}",
+                config.vga,
+                comment_safe(&config.graphics_device())
+            )
+        } else if config.graphics.enabled() {
+            "virtio".into()
+        } else {
+            config.vga.clone()
+        },
+        config.disk_interface
     ));
     if is_windows {
         script.push_str("# Windows VM with unique SMBIOS identifiers\n");
@@ -1730,16 +1756,30 @@ fn build_qemu_command_with_os_impl<'a>(
     // VGA / Graphics. The generated script owns optional window-size overrides.
     args.push("\"${VM_CURATOR_VIDEO_ARGS[@]}\"".to_string());
 
-    // Display (with GL if enabled, escaped to prevent injection)
-    if config.gl_acceleration {
-        args.push(format!("-display {},gl=on", shell_escape(&config.display)));
+    // Library callers can set graphics directly, bypassing the wizard.
+    let display = if config.graphics.enabled() && !super::graphics::supports_gl(&config.display) {
+        "sdl"
     } else {
-        args.push(format!("-display {}", shell_escape(&config.display)));
-    }
+        &config.display
+    };
+    let display_arg = if config.graphics.enabled() {
+        super::graphics::display_with_gl(display, true)
+    } else {
+        display.to_owned()
+    };
+    let safe_display = if display_arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.,=".contains(c))
+    {
+        display_arg
+    } else {
+        shell_escape(&display_arg)
+    };
+    args.push(format!("-display {safe_display}"));
 
     // Audio backend (must be declared before devices that use it)
     if !config.audio.is_empty() {
-        if config.display == "spice-app" {
+        if display == "spice-app" {
             args.push("-audiodev spice,id=audio0".to_string());
         } else {
             args.push("-audiodev pa,id=audio0".to_string());
@@ -1747,7 +1787,7 @@ fn build_qemu_command_with_os_impl<'a>(
     }
 
     // SPICE guest-agent channel for clipboard sharing (needs spice-vdagent in the guest)
-    if config.display == "spice-app" {
+    if display == "spice-app" {
         for a in SPICE_AGENT_ARGS {
             args.push((*a).to_string());
         }
@@ -1846,11 +1886,28 @@ fn build_qemu_command_with_os_impl<'a>(
         args.push("-device tpm-tis,tpmdev=tpm0".to_string());
     }
 
-    // Extra args - these come from QEMU profiles and are considered trusted
-    // They may contain complex argument structures that shouldn't be escaped
-    // (e.g., "-device virtio-vga-gl" or "-display sdl,gl=on")
-    for arg in &config.extra_args {
-        args.push(arg.clone());
+    // Only suppress the original adapter for this launch. The wizard needs
+    // the unmodified profile when the user switches back to -vga none.
+    if config.graphics.enabled() || config.vga != "none" {
+        args.extend(super::graphics::filter_video_args(
+            &config.extra_args,
+            |flag, value| match flag {
+                "-display" => config.graphics.enabled(),
+                "-device" if config.has_non_vga_gpu() => {
+                    config.vga != "none" && super::graphics::is_vga_device(value)
+                }
+                "-device" if config.graphics.enabled() && config.profile_gl_device.is_some() => {
+                    false
+                }
+                "-device" => {
+                    config.profile_primary_device.as_deref() == Some(value)
+                        || super::graphics::is_vga_device(value)
+                }
+                _ => true,
+            },
+        ));
+    } else {
+        args.extend(config.extra_args.iter().cloned());
     }
 
     // QMP monitor socket — enables pause/resume and live monitoring
