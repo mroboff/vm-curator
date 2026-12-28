@@ -703,6 +703,65 @@ mod tests {
     }
 
     #[test]
+    fn gl_label_matches_toggle_even_with_comments_or_display_only_gl() {
+        use crate::vm::graphics::{edit, Change};
+        let mut vm = test_vm();
+        for (script, enabled) in [
+            ("-vga virtio -display gtk,gl=on", true),
+            (
+                "-vga std -display gtk # formerly -device virtio-vga-gl",
+                false,
+            ),
+        ] {
+            vm.config.raw_script = script.into();
+            let items = get_menu_items(&vm, &Config::default());
+            let toggle = items
+                .iter()
+                .find(|item| item.action == MenuAction::Graphics(Change::OpenGl))
+                .unwrap();
+            assert_eq!(toggle.description.starts_with("ON"), enabled);
+            let (updated, mode) = edit(script, Change::OpenGl).unwrap();
+            assert_eq!(mode.enabled(), !enabled);
+            vm.config.raw_script = updated;
+            assert_eq!(vm.config.has_gl_acceleration(), !enabled);
+        }
+    }
+
+    #[test]
+    fn graphics_menu_reflects_saved_script() {
+        use crate::vm::graphics::Change;
+        let mut vm = test_vm();
+        let dir = tempfile::tempdir().unwrap();
+        vm.launch_script = dir.path().join("launch.sh");
+        std::fs::write(
+            &vm.launch_script,
+            "-device usb-tablet -device virtio-vga-gl -display sdl,gl=on\n",
+        )
+        .unwrap();
+        for (change, expected) in [
+            (Change::Venus, Some("8G")),
+            (Change::Resize(1), Some("16G")),
+            (Change::Resize(1), Some("256M")),
+            (Change::OpenGl, None),
+        ] {
+            crate::ui::update_graphics(&vm.launch_script, change, None).unwrap();
+            vm.config.raw_script = std::fs::read_to_string(&vm.launch_script).unwrap();
+            let items = get_menu_items(&vm, &Config::default());
+            let size = items
+                .iter()
+                .find(|i| i.action == MenuAction::Graphics(Change::Resize(1)));
+            assert_eq!(size.map(|i| i.description), expected);
+            for toggle in [Change::OpenGl, Change::Blobs, Change::Venus] {
+                let item = items
+                    .iter()
+                    .find(|i| i.action == MenuAction::Graphics(toggle))
+                    .unwrap();
+                assert_eq!(item.description.starts_with("ON"), expected.is_some());
+            }
+        }
+    }
+
+    #[test]
     fn management_menu_exposes_storage_resize() {
         let items = get_menu_items(&test_vm(), &Config::default());
         let resize = items

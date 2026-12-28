@@ -1776,6 +1776,479 @@ fn test_generate_launch_script_sets_window_name_from_vm_dir() {
     assert_eq!(names, invocations, "one -name per invocation");
 }
 
+#[test]
+fn venus_wizard_and_management_round_trip_with_window_size() {
+    use crate::vm::graphics::{current, edit, Change, Graphics};
+    let mut config = WizardQemuConfig {
+        vga: "std".into(),
+        display: "gtk".into(),
+        ..Default::default()
+    };
+    config.change_graphics(Change::Venus);
+    assert_eq!(config.vga, "virtio");
+    assert_eq!(config.display, "gtk");
+    let command =
+        build_qemu_command_with_os(&config, "disk.qcow2", &InstallMedia::None, None, None);
+    assert!(command.contains("-display gtk,gl=on"));
+    let setup = generate_video_args_setup(&config);
+    assert_eq!(current(&setup), config.graphics);
+    let device = "virtio-vga-gl,hostmem=8G,blob=on,venus=on";
+    assert_eq!(eval_video_args_setup(&setup, None), ["-device", device]);
+    assert_eq!(
+        eval_video_args_setup(&setup, Some("1920x1080"))[1],
+        format!("{device},xres=1920,yres=1080")
+    );
+
+    let script = format!("{setup}if false; then\nqemu-system-x86_64 \"${{VM_CURATOR_VIDEO_ARGS[@]}}\" -display gtk,gl=on\nfi\n");
+    let (resized, mode) = edit(&script, Change::Resize(-1)).unwrap();
+    assert_eq!(current(&resized), mode);
+    assert_eq!(
+        eval_video_args_setup(&resized, Some("1280x720"))[1],
+        "virtio-vga-gl,hostmem=4G,blob=on,venus=on,xres=1280,yres=720"
+    );
+    let (blobs, _) = edit(&resized, Change::Venus).unwrap();
+    assert_eq!(
+        eval_video_args_setup(&blobs, None)[1],
+        "virtio-vga-gl,hostmem=4G,blob=on"
+    );
+    let (gl, _) = edit(&blobs, Change::Blobs).unwrap();
+    assert_eq!(current(&gl), Graphics::OpenGl);
+    assert!(!gl.contains("hostmem="));
+    let (off, _) = edit(&gl, Change::OpenGl).unwrap();
+    assert!(!off.contains("gl=on"));
+    assert_eq!(eval_video_args_setup(&off, None), ["-vga", "virtio"]);
+    assert_eq!(
+        eval_video_args_setup(&off, Some("1280x720"))[1],
+        "virtio-vga,xres=1280,yres=720"
+    );
+    let (enabled, _) = edit(&off, Change::Venus).unwrap();
+    assert_eq!(eval_video_args_setup(&enabled, None)[1], device);
+    assert!(enabled.contains("-display gtk,gl=on"));
+}
+
+#[test]
+fn profile_video_is_normalized_once_and_can_be_disabled() {
+    use crate::vm::graphics::{inspect, Change};
+    let device = "virtio-vga-gl,hostmem=4G,blob=on,venus=on";
+    for extra_args in [
+        vec![
+            format!("-device {device}"),
+            "-display gtk,grab-on-hover=on,gl=es".into(),
+        ],
+        vec![
+            "-device".into(),
+            device.into(),
+            "-display".into(),
+            "gtk,grab-on-hover=on,gl=es".into(),
+        ],
+        vec![format!(
+            "-device '{device}' -display gtk,grab-on-hover=on,gl=es"
+        )],
+    ] {
+        let profile = crate::metadata::QemuProfile {
+            vga: "none".into(),
+            extra_args,
+            ..Default::default()
+        };
+        let mut cfg = WizardQemuConfig::from_profile(&profile);
+        assert!(cfg.graphics.venus());
+        assert_eq!(cfg.graphics.hostmem(), Some("4G"));
+        assert!(cfg.extra_args.is_empty());
+        let script =
+            generate_launch_script_with_os("Test", "disk.qcow2", None, false, &cfg, None, None);
+        assert_eq!(inspect(&script).unwrap(), cfg.graphics);
+        assert_eq!(script.matches(device).count(), 2); // Default and size override only.
+        let cmd = build_qemu_command_with_os(&cfg, "disk.qcow2", &InstallMedia::None, None, None);
+        assert_eq!(cmd.matches("-display ").count(), 1);
+        assert!(cmd.contains("-display gtk,gl=es,grab-on-hover=on"));
+        assert!(!cmd.contains("-device virtio-vga-gl"));
+        cfg.change_graphics(Change::OpenGl);
+        let off =
+            generate_launch_script_with_os("Test", "disk.qcow2", None, false, &cfg, None, None);
+        assert!(
+            !off.contains("venus=") && !off.contains("gl=es") && !off.contains("virtio-vga-gl")
+        );
+        assert!(off.contains("-display gtk,grab-on-hover=on"));
+    }
+}
+
+#[test]
+fn accelerated_profile_replaces_only_the_secondary_video_arguments() {
+    use crate::vm::graphics::Change;
+    let profile = crate::metadata::QemuProfile {
+        vga: "none".into(),
+        extra_args: vec![
+            "-device vmware-svga,vgamem_mb=256".into(),
+            "-device usb-kbd".into(),
+        ],
+        ..Default::default()
+    };
+    let mut cfg = WizardQemuConfig::from_profile(&profile);
+    cfg.change_graphics(Change::Venus);
+    let cmd = build_qemu_command_with_os(&cfg, "disk.qcow2", &InstallMedia::None, None, None);
+    assert!(!cmd.contains("vmware-svga"));
+    assert!(cmd.contains("-device usb-kbd"));
+    assert!(generate_video_args_setup(&cfg).contains("venus=on"));
+    cfg.change_graphics(Change::OpenGl);
+    let cmd = build_qemu_command_with_os(&cfg, "disk.qcow2", &InstallMedia::None, None, None);
+    assert!(cmd.contains("-device vmware-svga,vgamem_mb=256"));
+    assert_eq!(
+        eval_video_args_setup(&generate_video_args_setup(&cfg), None),
+        ["-vga", "none"]
+    );
+}
+
+#[test]
+fn library_keeps_gtk_options_and_existing_gl_mode() {
+    use crate::vm::graphics::{Change, Graphics};
+    for (display, expected) in [
+        ("gtk,grab-on-hover=on", "gtk,gl=on,grab-on-hover=on"),
+        ("gtk,gl=core,zoom-to-fit=on", "gtk,gl=core,zoom-to-fit=on"),
+        ("sdl,gl=off,show-cursor=on", "sdl,gl=on,show-cursor=on"),
+    ] {
+        let cfg = WizardQemuConfig {
+            display: display.into(),
+            graphics: Graphics::Off.changed(Change::Venus),
+            ..Default::default()
+        };
+        let cmd = build_qemu_command_with_os(&cfg, "disk.qcow2", &InstallMedia::None, None, None);
+        assert!(cmd.contains(&format!("-display {expected} ")), "{cmd}");
+    }
+}
+
+#[test]
+fn custom_venus_device_survives_profile_import_and_resize() {
+    use crate::vm::graphics::Change;
+    let device = "virtio-vga-gl,hostmem=1G,blob=on,venus=on,id=gpu0";
+    let mut cfg = WizardQemuConfig::from_profile(&crate::metadata::QemuProfile {
+        vga: "none".into(),
+        extra_args: vec![
+            format!("-device {device} -display gtk,gl=on"),
+            "-device usb-kbd".into(),
+        ],
+        ..Default::default()
+    });
+    assert!(cfg.graphics.venus());
+    assert_eq!(cfg.graphics.hostmem(), Some("1G"));
+    let setup = generate_video_args_setup(&cfg);
+    assert_eq!(eval_video_args_setup(&setup, None), ["-device", device]);
+    assert_eq!(
+        eval_video_args_setup(&setup, Some("1600x900"))[1],
+        format!("{device},xres=1600,yres=900")
+    );
+    let cmd = build_qemu_command_with_os(&cfg, "disk.qcow2", &InstallMedia::None, None, None);
+    assert!(cmd.contains("-device usb-kbd"));
+    assert!(!cmd.contains("virtio-vga-gl"));
+    assert_eq!(cmd.matches("-display gtk,gl=on").count(), 1);
+
+    cfg.change_graphics(Change::Resize(1));
+    let resized = cfg.graphics_device();
+    assert!(resized.contains("hostmem=2G") && resized.contains("venus=on"));
+    assert_eq!(resized.matches("id=gpu0").count(), 1);
+    cfg.change_graphics(Change::Venus);
+    assert!(cfg.graphics_device().contains("id=gpu0"));
+    assert!(!cfg.graphics_device().contains("venus="));
+    cfg.change_graphics(Change::OpenGl);
+    assert!(!generate_video_args_setup(&cfg).contains("virtio-vga-gl"));
+    assert!(!cfg.display.contains("gl="));
+}
+
+#[test]
+fn custom_gl_device_does_not_require_a_separate_gl_display_argument() {
+    for device in [
+        "virtio-vga-gl,id=gpu0",
+        "virtio-vga-gl,blob=on",
+        "virtio-vga-gl,hostmem=1G",
+        "virtio-vga-gl,hostmem=1G,blob=off",
+        "virtio-vga-gl,hostmem=1024M,blob=on,venus=on",
+        "virtio-gpu-gl-pci,id=gpu1",
+        "virtio-gpu-gl-pci,id=gpu1,xres=1280,yres=800",
+    ] {
+        let cfg = WizardQemuConfig::from_profile(&crate::metadata::QemuProfile {
+            vga: "none".into(),
+            display: "sdl".into(),
+            extra_args: vec!["-device".into(), device.into()],
+            ..Default::default()
+        });
+        assert!(cfg.graphics.enabled());
+        assert_eq!(cfg.graphics.venus(), device.contains("venus=on"));
+        let setup = generate_video_args_setup(&cfg);
+        let mut expected = if device.starts_with("virtio-gpu-gl") {
+            vec!["-vga", "none", "-device", device]
+        } else {
+            vec!["-device", device]
+        };
+        assert_eq!(eval_video_args_setup(&setup, None), expected);
+        let resized = format!("{device},xres=1600,yres=900");
+        if !device.contains("xres=") {
+            *expected.last_mut().unwrap() = &resized;
+        }
+        assert_eq!(eval_video_args_setup(&setup, Some("1600x900")), expected);
+        let cmd = build_qemu_command_with_os(&cfg, "disk.qcow2", &InstallMedia::None, None, None);
+        assert!(cmd.contains("-display sdl,gl=on"));
+        assert!(!cmd.contains(device));
+    }
+}
+
+#[test]
+fn display_gl_does_not_replace_the_guest_adapter() {
+    use crate::vm::graphics::Change;
+    for device in [
+        "vmware-svga,vgamem_mb=256",
+        "virtio-vga,id=gpu0,xres=1280,yres=800",
+    ] {
+        for display_in_args in [true, false] {
+            let mut profile = crate::metadata::QemuProfile {
+                vga: "none".into(),
+                display: "sdl,gl=on".into(),
+                extra_args: vec![format!("-device {device}"), "-device usb-kbd".into()],
+                ..Default::default()
+            };
+            if display_in_args {
+                profile.display = "gtk".into();
+                profile.extra_args.push("-display sdl,gl=on".into());
+            }
+            let mut cfg = WizardQemuConfig::from_profile(&profile);
+            let command = |cfg: &WizardQemuConfig| {
+                build_qemu_command_with_os(cfg, "disk.qcow2", &InstallMedia::None, None, None)
+            };
+            assert!(!cfg.graphics.enabled());
+            assert_eq!(
+                eval_video_args_setup(&generate_video_args_setup(&cfg), None),
+                ["-vga", "none"]
+            );
+            let original = command(&cfg);
+            assert_eq!(original.matches(device).count(), 1);
+            assert_eq!(original.matches("-display sdl,gl=on").count(), 1);
+            cfg.change_graphics(Change::Venus);
+            assert!(cfg.graphics.venus());
+            assert!(!command(&cfg).contains(device));
+            assert!(command(&cfg).contains("usb-kbd"));
+            cfg.change_graphics(Change::OpenGl);
+            assert_eq!(cfg.vga, "none");
+            assert_eq!(command(&cfg).matches(device).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn imported_window_survives_venus_toggles_until_explicit_resize() {
+    use crate::vm::graphics::{edit, inspect, Change};
+    for (size, venus) in [
+        ("16G", "on"),
+        ("1G", "off"),
+        ("128M", "false"),
+        ("32G", "true"),
+    ] {
+        let device = format!("virtio-vga-gl,hostmem={size},blob=on,venus={venus}");
+        let profile = crate::metadata::QemuProfile {
+            vga: "none".into(),
+            extra_args: vec![format!("-device {device}")],
+            ..Default::default()
+        };
+        let mut cfg = WizardQemuConfig::from_profile(&profile);
+        let enabled = matches!(venus, "on" | "true");
+        assert_eq!(cfg.graphics.venus(), enabled);
+        assert_eq!(cfg.graphics.hostmem(), Some(size));
+        let script =
+            generate_launch_script_with_os("Test", "disk.qcow2", None, false, &cfg, None, None);
+        assert_eq!(inspect(&script).unwrap(), cfg.graphics);
+        let (updated, next) = edit(&script, Change::Venus).unwrap();
+        cfg.change_graphics(Change::Venus);
+        assert_eq!(cfg.graphics, next);
+        assert_eq!(inspect(&updated).unwrap(), next);
+        assert_eq!(next.venus(), !enabled);
+        assert_eq!(next.hostmem(), Some(size));
+        assert!(cfg.graphics_device().contains(&format!("hostmem={size}")));
+        cfg.change_graphics(Change::Venus);
+        assert_eq!(cfg.graphics_device(), device);
+        if size == "16G" {
+            assert_eq!(
+                cfg.graphics.changed(Change::Resize(-1)).hostmem(),
+                Some("8G")
+            );
+            assert_eq!(
+                cfg.graphics.changed(Change::Resize(1)).hostmem(),
+                Some("256M")
+            );
+        }
+    }
+}
+
+#[test]
+fn imported_gl_options_can_enable_venus_without_losing_the_window() {
+    use crate::vm::graphics::{edit, inspect, Change};
+    for (options, blobs, size) in [
+        ("blob=on", true, None),
+        ("hostmem=1G,blob=off", false, Some("1G")),
+        ("hostmem=2G", false, Some("2G")),
+    ] {
+        let device = format!("virtio-vga-gl,{options}");
+        let mut cfg = WizardQemuConfig::from_profile(&crate::metadata::QemuProfile {
+            display: "gtk".into(),
+            extra_args: vec![format!("-device {device}")],
+            ..Default::default()
+        });
+        assert!(cfg.graphics.enabled());
+        assert_eq!(cfg.graphics.blobs(), blobs);
+        assert_eq!(cfg.graphics.hostmem(), size);
+        assert_eq!(cfg.graphics_device(), device);
+        let script =
+            generate_launch_script_with_os("Test", "disk.qcow2", None, false, &cfg, None, None);
+        assert_eq!(inspect(&script).unwrap(), cfg.graphics);
+        assert!(script.contains("-display gtk,gl=on"));
+        cfg.change_graphics(Change::Venus);
+        let (updated, mode) = edit(&script, Change::Venus).unwrap();
+        assert_eq!(inspect(&updated).unwrap(), mode);
+        assert_eq!(mode, cfg.graphics);
+        assert!(mode.venus() && mode.blobs());
+        assert_eq!(mode.hostmem(), size.or(Some("8G")));
+    }
+}
+
+#[test]
+fn profile_secondary_gpu_survives_primary_graphics_changes() {
+    use crate::vm::graphics::Change;
+    let second = "virtio-gpu-pci,id=gpu1,xres=1024,yres=768";
+    for (primary, vga) in [
+        ("virtio-gpu-gl-pci,id=gpu0", "none"),
+        ("virtio-vga-gl,id=gpu0", "none"),
+        ("virtio-vga,id=gpu0", "none"),
+        ("", "std"),
+    ] {
+        for reverse in [false, true] {
+            let mut extra_args = vec![format!("-device {second}"), "-device usb-kbd".to_owned()];
+            if !primary.is_empty() {
+                extra_args.insert(if reverse { 2 } else { 0 }, format!("-device {primary}"));
+            }
+            let mut cfg = WizardQemuConfig::from_profile(&crate::metadata::QemuProfile {
+                vga: vga.into(),
+                display: "sdl".into(),
+                extra_args,
+                ..Default::default()
+            });
+            let check = |cfg: &WizardQemuConfig| {
+                let cmd =
+                    build_qemu_command_with_os(cfg, "disk.qcow2", &InstallMedia::None, None, None);
+                assert_eq!(cmd.matches(second).count(), 1, "{cmd}");
+                assert_eq!(cmd.matches("usb-kbd").count(), 1);
+                if cfg.graphics.enabled() {
+                    assert!(!cmd.contains("gpu0"));
+                    let setup = generate_video_args_setup(cfg);
+                    for size in [None, Some("1600x900")] {
+                        let args = eval_video_args_setup(&setup, size);
+                        assert_eq!(args.iter().filter(|s| *s == "-device").count(), 1);
+                        if primary.contains("-gl") {
+                            assert!(args.last().unwrap().contains("id=gpu0"));
+                        }
+                    }
+                } else if primary == "virtio-vga,id=gpu0" {
+                    assert!(cmd.contains(primary));
+                }
+            };
+            check(&cfg);
+            for change in [
+                Change::Venus,
+                Change::Resize(-1),
+                Change::OpenGl,
+                Change::Venus,
+            ] {
+                cfg.change_graphics(change);
+                check(&cfg);
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_and_hex_windows_preserve_profile_gl_and_toggle_correctly() {
+    use crate::vm::graphics::{edit, inspect, Change, Graphics};
+    for (options, size, venus) in [
+        ("hostmem=0", None, false),
+        ("hostmem=0x0,blob=on", None, false),
+        ("hostmem=0x40000000,blob=on,venus=on", Some("1G"), true),
+        ("hostmem=0X100000000,blob=on", Some("4G"), false),
+    ] {
+        let device = format!("virtio-vga-gl,{options}");
+        let mut cfg = WizardQemuConfig::from_profile(&crate::metadata::QemuProfile {
+            vga: "none".into(),
+            display: "sdl".into(),
+            extra_args: vec![format!("-device {device}")],
+            ..Default::default()
+        });
+        assert!(cfg.graphics.enabled());
+        assert_eq!(cfg.graphics.hostmem(), size);
+        assert_eq!(cfg.graphics.venus(), venus);
+        assert_eq!(cfg.graphics_device(), device);
+        let script =
+            generate_launch_script_with_os("Test", "disk.qcow2", None, false, &cfg, None, None);
+        assert!(script.contains("-display sdl,gl=on"));
+        assert_eq!(inspect(&script).unwrap(), cfg.graphics);
+        cfg.change_graphics(Change::Venus);
+        let (updated, mode) = edit(&script, Change::Venus).unwrap();
+        assert_eq!(inspect(&updated).unwrap(), cfg.graphics);
+        assert_eq!(mode.hostmem(), size.or(Some("8G")));
+        assert_eq!(mode.venus(), !venus);
+    }
+    for invalid in [
+        "0,hostmem=1G",
+        "0,blob=on,venus=on",
+        "0xC0000000",
+        "0x10000000000000000",
+    ] {
+        assert!(Graphics::parse_device(&format!("virtio-vga-gl,hostmem={invalid}")).is_none());
+    }
+}
+
+#[test]
+fn non_vga_renderer_preserves_explicit_vga_during_toggles_and_resize() {
+    use crate::vm::graphics::{change_display, Change};
+    for vga in ["std", "qxl", "none"] {
+        let mut cfg = WizardQemuConfig::from_profile(&crate::metadata::QemuProfile {
+            vga: vga.into(),
+            display: "gtk".into(),
+            extra_args: vec!["-device virtio-gpu-gl-pci,id=secondary,stats=off".into()],
+            ..Default::default()
+        });
+        for step in [
+            None,
+            Some(Change::Venus),
+            Some(Change::OpenGl),
+            Some(Change::OpenGl),
+        ] {
+            if let Some(change) = step {
+                cfg.change_graphics(change);
+            }
+            let setup = generate_video_args_setup(&cfg);
+            for size in [None, Some("1600x900")] {
+                let args = eval_video_args_setup(&setup, size);
+                assert_eq!(&args[..3], ["-vga", vga, "-device"]);
+                assert_eq!(args.len(), 4);
+                let device = &args[3];
+                assert!(device.contains("id=secondary"));
+                assert_eq!(device.contains("xres=1600,yres=900"), size.is_some());
+                assert_eq!(device.contains("stats=off"), cfg.graphics.enabled());
+                assert_eq!(device.contains("venus=on"), cfg.graphics.venus());
+                assert!(device.starts_with(if cfg.graphics.enabled() {
+                    "virtio-gpu-gl-pci,"
+                } else {
+                    "virtio-gpu-pci,"
+                }));
+            }
+            let script =
+                generate_launch_script_with_os("Test", "disk.qcow2", None, false, &cfg, None, None);
+            assert_eq!(
+                script.contains("-display gtk,gl=on"),
+                cfg.graphics.enabled()
+            );
+            assert_eq!(
+                change_display(&script, "sdl").unwrap(),
+                script.replace("-display gtk", "-display sdl")
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Script-injection hardening
 // ---------------------------------------------------------------------------

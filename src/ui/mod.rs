@@ -2989,6 +2989,132 @@ mod tests {
     use crate::vm::QemuConfig;
     use std::cell::Cell;
 
+    #[test]
+    fn switching_from_spice_updates_audio_in_every_boot_mode() {
+        use crate::vm::{create::generate_launch_script_with_os, graphics::Change};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        let config = crate::wizard_types::WizardQemuConfig {
+            display: "spice-app".into(),
+            vga: "virtio".into(),
+            ..Default::default()
+        };
+        let original =
+            generate_launch_script_with_os("Test", "disk.qcow2", None, false, &config, None, None);
+        let branches = original.matches("-display spice-app").count();
+        assert!(branches > 1);
+        std::fs::write(&path, original).unwrap();
+        update_vm_display(&path, "sdl").unwrap();
+        update_graphics(&path, Change::Venus, None).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(updated.matches("-display sdl,gl=on").count(), branches);
+        assert_eq!(updated.matches("-audiodev pa,id=audio0").count(), branches);
+        assert!(!updated.contains("-audiodev spice"));
+        assert!(updated.contains("venus=on"));
+        update_graphics(&path, Change::OpenGl, None).unwrap();
+        update_vm_display(&path, "spice-app").unwrap();
+        let restored = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            restored.matches("-audiodev spice,id=audio0").count(),
+            branches
+        );
+        assert!(!restored.contains("-audiodev pa"));
+    }
+
+    #[test]
+    fn disable_display_only_gl_on_implicit_vga_then_switch_backend() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        let script = "qemu-system-x86_64 -display gtk,gl=on\n";
+        std::fs::write(&path, script).unwrap();
+        assert!(update_vm_display(&path, "none").is_err());
+        update_graphics(&path, Change::OpenGl, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "qemu-system-x86_64 -display gtk\n"
+        );
+        update_vm_display(&path, "none").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "qemu-system-x86_64 -display none\n"
+        );
+        assert!(update_graphics(&path, Change::Venus, None).is_err());
+    }
+
+    #[test]
+    fn unresolved_video_devices_never_leave_a_partial_display_edit() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        for prefix in [
+            "VIDEO=(-device virtio-vga-gl)",
+            "VIDEO=(\n    -device\n    virtio-vga-gl\n)",
+            "VIDEO=(-device \"$GPU\")",
+            "VM_CURATOR_VIDEO_DEVICE=virtio-vga-gl\nVM_CURATOR_VIDEO_ARGS=(-device \"$VM_CURATOR_VIDEO_DEVICE\")",
+        ] {
+            let original = format!("{prefix}\nqemu-system-x86_64 \"${{VIDEO[@]}}\" -display sdl,gl=on\n");
+            std::fs::write(&path,&original).unwrap();
+            assert!(update_graphics(&path, Change::OpenGl, None).is_err());
+            assert!(update_vm_display(&path,"none").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),original);
+        }
+    }
+
+    #[test]
+    fn unsafe_graphics_edits_leave_launch_script_untouched() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        for original in [
+            "DISPLAY_ARGS=\"-display sdl,gl=on\"\nqemu-system-x86_64 -device virtio-vga-gl $DISPLAY_ARGS\n",
+            "qemu-system-x86_64 -vga std -display gtk -name \"test -vga std\"\n",
+            "message=\"example\n-vga std -display gtk\n\"\nqemu-system-x86_64 -vga std -display gtk\n",
+            "cat <<'EOF'\n-vga std -display gtk\nEOF\nqemu-system-x86_64 -vga std -display gtk\n",
+            "if true; then\nqemu-system-x86_64 -vga std -display gtk\n",
+        ] {
+            std::fs::write(&path, original).unwrap();
+            assert!(update_graphics(&path, Change::Venus, None).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert!(update_vm_display(&path, "sdl").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn display_requires_gl_support_until_opengl_is_disabled() {
+        use crate::vm::graphics::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sh");
+        let marker = dir.path().join("executed");
+        std::fs::write(
+            &path,
+            format!(
+                "touch '{}'\nqemu-system-x86_64 -vga std -display gtk\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        for change in [Change::Venus, Change::Venus, Change::Blobs] {
+            update_graphics(&path, change, None).unwrap();
+            let before = std::fs::read_to_string(&path).unwrap();
+            for backend in ["none", "vnc", "spice-app"] {
+                assert!(update_vm_display(&path, backend).is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+            }
+        }
+        update_vm_display(&path, "gtk").unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("-display gtk,gl=on"));
+        update_graphics(&path, Change::OpenGl, None).unwrap();
+        update_vm_display(&path, "none").unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("-display none\n"));
+        assert!(!marker.exists());
+    }
+
     fn vm_with_disks(disks: Vec<DiskConfig>) -> crate::vm::DiscoveredVm {
         crate::vm::DiscoveredVm {
             id: "test-vm".to_string(),
