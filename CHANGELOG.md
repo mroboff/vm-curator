@@ -1,5 +1,9 @@
 # Changelog
 
+**v1.5.2**
+- A packaging fix. Nothing changes at runtime; if v1.5.1 is installed and working, there is no need to upgrade.
+- **Fix v1.5.1 failing to build with Nix** (and in any other packaging sandbox): one test wrote to the real private work directory, which needs either `$XDG_RUNTIME_DIR` or a home directory that can be created. The Nix build sandbox has neither (`HOME=/homeless-shelter`), so the check phase failed with `PermissionDenied` and the package never built. The directory logic now takes its location as an argument and the tests run against a temporary directory. CI also runs the test suite once with no runtime directory and a nonexistent home, so a test that depends on either fails there instead of in a packager's build.
+
 **v1.5.1**
 - A bug-fix, hardening and performance release. No new features; upgrading is recommended for everyone on v1.5.0.
 - The fixes below come from a code audit of v1.5.0 by [@frankrukatlx102-wq](https://github.com/frankrukatlx102-wq) (#117) — thank you.

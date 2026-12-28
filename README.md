@@ -12,6 +12,9 @@ A fast and friendly Rust TUI for managing desktop QEMU/KVM virtual machines — 
 
 ### Changelog
 
+**v1.5.2** — packaging fix
+- **Fix v1.5.1 failing to build with Nix**: a test needed a writable home directory, which build sandboxes do not provide. Nothing changes at runtime
+
 **v1.5.1** — bug fixes, hardening and performance (thanks to [@frankrukatlx102-wq](https://github.com/frankrukatlx102-wq) for the audit in #117)
 - **Fix Network Settings changes being discarded** (#119): `s` saves from any row, and Esc asks before throwing away unsaved changes
 - **Fix PCI/GPU passthrough "Permission denied" on `/dev/vfio/N`** (#116): the launch script now gives the launching user access to the bound devices — re-save the VM's PCI Passthrough selection to pick it up
