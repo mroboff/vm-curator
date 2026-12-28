@@ -69,9 +69,8 @@ Older releases and the full details of every change are in the changelog:
 - **System setup wizard**: One-click VFIO/IOMMU configuration with initramfs regeneration
 
 **3D Graphics Acceleration**
-- Para-virtualized 3D acceleration with `virtio-vga-gl` and SDL `gl=on`
-- Tested on NVIDIA RTX-4090 with driver 590.48.01+
-- Automatic SDL display selection for 3D-enabled VMs
+- Para-virtualized 3D acceleration with `virtio-vga-gl` and GTK or SDL `gl=on`
+- The wizard preserves a compatible display and its options, or selects an available GTK or SDL backend
 
 **Snapshot Management**
 - Create, restore, and delete snapshots for qcow2 disk images
@@ -316,7 +315,7 @@ Management menu options:
 - Multi-GPU Passthrough (if enabled)
 - Single GPU Passthrough (if enabled)
 - Change Display
-- 3D Acceleration toggle
+- 3D Acceleration (OpenGL), Memory Blobs, Vulkan (Venus), and Host Memory Window
 - Edit Notes
 - Resize Storage (grow the virtual disk)
 - Rename VM
@@ -324,6 +323,14 @@ Management menu options:
 - Reset VM (recreate disk)
 - Delete VM
 - Edit Raw Configuration
+
+#### Vulkan in Linux guests
+
+For a trusted VM, press `m` and select **Vulkan (Venus)**. This enables VirtIO GL and memory blobs together. Choose GTK or SDL first if the VM uses another display. Enabling acceleration preserves GTK and SDL options. The wizard preserves secondary GPUs when you change the primary adapter. You can switch between GTK and SDL while keeping custom GPU IDs. If vm-curator cannot resolve the launch arguments safely, it leaves the script unchanged. Disable OpenGL before switching to a backend without GL support. Changes take effect on the next full VM start. In the creation wizard, press Space on **Vulkan**.
+
+**Host Memory Window** defaults to `8G`. Press Enter in management or use the arrow keys in the wizard to cycle through sizes from `256M` to `16G`. Toggling Venus preserves imported power-of-two window sizes outside that range. Turning off Venus leaves blobs and OpenGL enabled. Turning off OpenGL disables all three.
+
+[QEMU's VirtIO GPU guide](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html) lists the requirements. Use a Vulkan-capable host GPU, Linux 6.13+, virglrenderer 1.0+, and QEMU with `virtio-vga-gl` support for `hostmem`, `blob`, and `venus`. The guest needs Linux 5.16+ and Mesa 24.2+. Install the Mesa Venus driver and Vulkan tools using the guest distribution’s package manager. Run `vulkaninfo --summary` and check for the Venus driver. A CPU renderer such as llvmpipe alone indicates software rendering.
 
 #### Create Wizard
 

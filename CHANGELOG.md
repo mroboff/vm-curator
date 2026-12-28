@@ -1,5 +1,9 @@
 # Changelog
 
+**Unreleased**
+- Added VirtIO memory blobs, configurable host memory windows and Vulkan through Venus in the creation wizard and VM management menu. Existing launch scripts require no migration.
+- **Breaking Rust API change** — Replace the boolean `WizardQemuConfig::gl_acceleration` field with `graphics` from `vm_curator::vm::graphics`. Use `Graphics::Off` for `false` and `Graphics::OpenGl` for `true`. For full struct literals, set `profile_gl_device: None` and `profile_primary_device: None` unless preserving a custom device. Read the current state with `config.graphics.enabled()`. To toggle acceleration and update the adapter and display together, call `config.change_graphics(Change::OpenGl)`. Use `Change::Venus` to toggle Vulkan. During launch script generation, accelerated modes default to VirtIO VGA, preserve explicit non-VGA GPUs alongside the selected VGA adapter, and fall back to SDL if the requested display is neither GTK nor SDL.
+
 **v1.5.2**
 - A packaging fix. Nothing changes at runtime; if v1.5.1 is installed and working, there is no need to upgrade.
 - **Fix v1.5.1 failing to build with Nix** (and in any other packaging sandbox): one test wrote to the real private work directory, which needs either `$XDG_RUNTIME_DIR` or a home directory that can be created. The Nix build sandbox has neither (`HOME=/homeless-shelter`), so the check phase failed with `PermissionDenied` and the package never built. The directory logic now takes its location as an argument and the tests run against a temporary directory. CI also runs the test suite once with no runtime directory and a nonexistent home, so a test that depends on either fails there instead of in a packager's build.
