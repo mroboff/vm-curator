@@ -39,6 +39,12 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      # Packaging sandboxes (Nix, among others) run the test suite with no
+      # runtime dir and a HOME that does not exist. Tests must not depend on
+      # either; v1.5.1 failed to build with Nix because one did.
+      - name: Test without a home directory
+        run: env -u XDG_RUNTIME_DIR -u XDG_CONFIG_HOME HOME=/homeless-shelter CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" cargo test --locked
+
       - name: Test raw disk resize with qemu-img
         run: cargo test --locked --lib commands::qemu_img::tests::resize_raw_disk_end_to_end -- --ignored --exact
 

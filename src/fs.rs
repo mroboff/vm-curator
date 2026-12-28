@@ -139,13 +139,28 @@ pub fn setup_vm_directory(path: &Path) -> Result<bool> {
 /// and the `sudo`/`pkexec` that consumes it. `$XDG_RUNTIME_DIR` is a per-user
 /// `0700` tmpfs; the fallback is a `0700` directory under the user's config.
 pub fn private_work_dir() -> std::io::Result<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+    let base = private_base_dir(std::env::var_os("XDG_RUNTIME_DIR"), dirs::config_dir())
+        .ok_or_else(|| std::io::Error::other("no runtime or config directory available"))?;
+    private_work_dir_in(&base)
+}
 
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+/// Pick the parent of the private directory: `runtime_dir` (the value of
+/// `$XDG_RUNTIME_DIR`) when it names an existing absolute directory, else
+/// `config_dir`. Never a shared temp directory.
+fn private_base_dir(
+    runtime_dir: Option<std::ffi::OsString>,
+    config_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    runtime_dir
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
-        .or_else(dirs::config_dir)
-        .ok_or_else(|| std::io::Error::other("no runtime or config directory available"))?;
+        .or(config_dir)
+}
+
+/// Create `base/vm-curator/run` (and parents) and restrict it to `0700`.
+fn private_work_dir_in(base: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = base.join("vm-curator").join("run");
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -160,10 +175,20 @@ pub fn write_private_file(
     content: &str,
     mode: u32,
 ) -> std::io::Result<std::path::PathBuf> {
+    write_private_file_in(&private_work_dir()?, name, content, mode)
+}
+
+/// [`write_private_file`] against an explicit directory.
+fn write_private_file_in(
+    dir: &Path,
+    name: &str,
+    content: &str,
+    mode: u32,
+) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let path = private_work_dir()?.join(name);
+    let path = dir.join(name);
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
