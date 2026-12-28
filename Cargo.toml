@@ -1,6 +1,6 @@
 [package]
 name = "vm-curator"
-version = "1.5.1"
+version = "1.5.2"
 edition = "2021"
 description = "A TUI application to manage QEMU VM library"
 authors = ["Mark Roboff"]
